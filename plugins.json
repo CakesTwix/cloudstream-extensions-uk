@@ -1,0 +1,486 @@
+[
+    {
+        "iconUrl": "https://animeon.club/assets/images/short-logo.png",
+        "fileHash": "sha256-c96c014f101f4361cb792f4adbc74a5095ebd39fdb0e04983acf09d2a99f1b2f",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 143500,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix",
+            "deleteBlack666"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 49,
+        "internalName": "AnimeONProvider",
+        "description": "AnimeON - \u0414\u0438\u0432\u0438\u0442\u0438\u0441\u044f \u0430\u043d\u0456\u043c\u0435 \u0443\u043a\u0440\u0430\u0457\u043d\u044c\u0441\u043a\u043e\u044e",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/AnimeONProvider.cs3",
+        "name": "AnimeONProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=animeua.club&sz=%size%",
+        "fileHash": "sha256-c3c9a6b971af115cfb0241aa81e9ca8bf62e011423815807d2312fc49bfdce46",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 31615,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 10,
+        "internalName": "AnimeUAProvider",
+        "description": "\u0422\u0443\u0442 \u043d\u0430 \u0432\u0430\u0441 \u0447\u0435\u043a\u0430\u044e\u0442\u044c \u0440\u0456\u0437\u043d\u043e\u043c\u0430\u043d\u0456\u0442\u043d\u0456 \u0436\u0430\u043d\u0440\u0438, \u0432 \u044f\u043a\u0438\u0445 \u0432\u0438 \u0437\u043c\u043e\u0436\u0435\u0442\u0435 \u043f\u0435\u0440\u0435\u0436\u0438\u0432\u0430\u0442\u0438 \u0440\u0430\u0437\u043e\u043c \u0456\u0437 \u0433\u0435\u0440\u043e\u044f\u043c\u0438 \u0432\u0441\u0435 \u0457\u0445\u043d\u0454 \u0436\u0438\u0442\u0442\u044f \u0432\u0456\u0434 \u043c\u043e\u043c\u0435\u043d\u0442\u0456\u0432 \u0440\u0430\u0434\u043e\u0441\u0442\u0456 \u0442\u0430 \u0437\u0430\u043a\u043e\u0445\u0430\u043d\u043e\u0441\u0442\u0456 \u0437 \u0436\u0430\u043d\u0440\u0443 \u0440\u043e\u043c\u0430\u043d\u0442\u0438\u043a\u0438 \u0434\u043e \u043d\u0435\u0439\u043c\u043e\u0432\u0456\u0440\u043d\u0438\u0445 \u043f\u0440\u0438\u0433\u043e\u0434 \u0444\u0435\u043d\u0442\u0430\u0437\u0456\u0439\u043d\u0438\u0445 \u0441\u0435\u0440\u0456\u0430\u043b\u0456\u0432. ",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/AnimeUAProvider.cs3",
+        "name": "AnimeUAProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=anitube.in.ua&sz=%size%",
+        "fileHash": "sha256-9a4da468b63af45b603f8478b03c088ea20793f881ffd41d1eca693dce6a17ec",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 78731,
+        "status": 3,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie"
+        ],
+        "version": 22,
+        "internalName": "AnitubeinuaProvider",
+        "description": "\u041d\u0430 \u043d\u0430\u0448\u043e\u043c\u0443 \u0441\u0430\u0439\u0442\u0456 \u0432\u0438 \u043c\u043e\u0436\u0435\u0442\u0435 \u043f\u043e\u0434\u0438\u0432\u0438\u0442\u0438\u0441\u044f \u0430\u043d\u0456\u043c\u0435 \u043e\u043d\u043b\u0430\u0439\u043d \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u044e \u0431\u0435\u0437\u043a\u043e\u0448\u0442\u043e\u0432\u043d\u043e. \u0412\u0435\u043b\u0438\u043a\u0438\u0439 \u0441\u043f\u0438\u0441\u043e\u043a \u0430\u043d\u0456\u043c\u0435 \u043e\u043d\u043b\u0430\u0439\u043d \u0442\u0456\u043b\u044c\u043a\u0438 \u0443 \u043d\u0430\u0441.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/AnitubeinuaProvider.cs3",
+        "name": "AnitubeinuaProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=bambooua.com&sz=%size%",
+        "fileHash": "sha256-89bfd1b6aff3589d7ebf1187543975d71e02ff796db15c9f0ef74b81605341fd",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 39439,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AsianDrama"
+        ],
+        "version": 14,
+        "internalName": "BambooUAProvider",
+        "description": "BambooUA - \u041c\u0438 \u043a\u043e\u043c\u0430\u043d\u0434\u0430, \u0449\u043e \u0434\u0430\u0440\u0443\u0454 \u043f\u0435\u0440\u0435\u043a\u043b\u0430\u0434\u0438 \u0430\u0437\u0456\u0439\u0441\u044c\u043a\u0438\u0445 \u0444\u0456\u043b\u044c\u043c\u0456\u0432 / \u0448\u043e\u0443 / \u043a\u043b\u0456\u043f\u0456\u0432 / \u0434\u043e\u0440\u0430\u043c \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u044e \u043c\u043e\u0432\u043e\u044e. \u041f\u0440\u0438\u0454\u0434\u043d\u0443\u0439\u0442\u0435\u0441\u044f \u0434\u043e \u043d\u0430\u0441! \u0417 \u043d\u0430\u043c\u0438 \u0442\u0438 \u0437\u0430\u0432\u0436\u0434\u0438 \u0431\u0443\u0434\u0435\u0448 \u043f\u0435\u0440\u0448\u0438\u043c!",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/BambooUAProvider.cs3",
+        "name": "BambooUAProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=cikava-ideya.top&sz=%size%",
+        "fileHash": "sha256-5892b39c5e978fd9279ef79fa26fe6ac6a31303c3ed49a628b645322d46259cf",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 21643,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Cartoon",
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 5,
+        "internalName": "CikavaIdeyaProvider",
+        "description": "\u0410 \u0446\u0435 \u0456\u0434\u0435\u044f)",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/CikavaIdeyaProvider.cs3",
+        "name": "CikavaIdeyaProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=coani.net&sz=%size%",
+        "fileHash": "sha256-fa18ffecdb0aafa081a29435124f3f9d1d125f11dffa20f9751ff452d5165980",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 37078,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix",
+            "Partizanin"
+        ],
+        "tvTypes": [
+            "TvSeries"
+        ],
+        "version": 3,
+        "internalName": "CoaninetProvider",
+        "description": "COANI \u2014 \u0446\u0435 \u043f\u043b\u0430\u0442\u0444\u043e\u0440\u043c\u0430 \u0434\u043b\u044f \u043f\u0435\u0440\u0435\u0433\u043b\u044f\u0434\u0443 \u0430\u043d\u0456\u043c\u0435 \u0442\u0430 \u0434\u0443\u043d\u0445\u0443\u0430, \u0441\u0442\u0432\u043e\u0440\u0435\u043d\u0430 \u0444\u0430\u043d\u0430\u0442\u0430\u043c\u0438 \u0434\u043b\u044f \u0444\u0430\u043d\u0430\u0442\u0456\u0432. \u041c\u0438 \u043f\u043e\u0454\u0434\u043d\u0443\u0454\u043c\u043e \u0437\u0440\u0443\u0447\u043d\u0438\u0439 \u043f\u0435\u0440\u0435\u0433\u043b\u044f\u0434, \u0440\u043e\u0437\u0443\u043c\u043d\u0456 \u0456\u043d\u0441\u0442\u0440\u0443\u043c\u0435\u043d\u0442\u0438 \u0442\u0430 \u0436\u0438\u0432\u0443 \u0441\u043f\u0456\u043b\u044c\u043d\u043e\u0442\u0443 \u0432 \u043e\u0434\u043d\u043e\u043c\u0443 \u043c\u0456\u0441\u0446\u0456.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/CoaninetProvider.cs3",
+        "name": "CoaninetProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=doramy.world&sz=%size%",
+        "fileHash": "sha256-9e1446316b0f84dcb3fcbdece0d0fbc74e1814d38397956a06141aa17dd37506",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 35849,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "AsianDrama",
+            "Movie"
+        ],
+        "version": 4,
+        "internalName": "DoramyWorldProvider",
+        "description": "\u0421\u0412\u0406\u0422 \u0414\u041e\u0420\u0410\u041c \u2013 \u043f\u043b\u0430\u0442\u0444\u043e\u0440\u043c\u0430 \u0434\u043b\u044f \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u0433\u043e \u0448\u0430\u043d\u0443\u0432\u0430\u043b\u044c\u043d\u0438\u043a\u0430 \u0430\u0437\u0456\u0439\u0441\u044c\u043a\u043e\u0457 \u043a\u0443\u043b\u044c\u0442\u0443\u0440\u0438, \u044f\u043a\u0430 \u0432\u0456\u0434\u043a\u0440\u0438\u043b\u0430\u0441\u044f 22 \u043b\u044e\u0442\u043e\u0433\u043e 2021.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/DoramyWorldProvider.cs3",
+        "name": "DoramyWorldProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=eneyida.tv&sz=%size%",
+        "fileHash": "sha256-8fb1f6c023cc7e116522ec5d59ce7f71e162801e253b3f9a292a48da1dabde67",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 40192,
+        "status": 3,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 20,
+        "internalName": "EneyidaProvider",
+        "description": "\u041c\u0435\u0442\u0430 \u043f\u0440\u043e\u0435\u043a\u0442\u0443 \u00ab\u0415\u043d\u0435\u0457\u0434\u0430\u00bb - \u043f\u043e\u043f\u0443\u043b\u044f\u0440\u0438\u0437\u0430\u0446\u0456\u044f \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u0457 \u043c\u043e\u0432\u0438, \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440\u0430\u0446\u0456\u044f \u0457\u0457 \u0440\u0456\u0437\u043d\u043e\u0431\u0430\u0440\u0432\u043d\u043e\u0441\u0442\u0456 \u0442\u0430 \u0441\u0443\u0447\u0430\u0441\u043d\u043e\u0441\u0442\u0456. \u041c\u0438 \u043f\u043b\u0430\u043d\u0443\u0454\u043c\u043e \u0440\u043e\u0431\u0438\u0442\u0438 \u0446\u0435 \u0447\u0435\u0440\u0435\u0437 \u0440\u0435\u0442\u0440\u0430\u043d\u0441\u043b\u044f\u0446\u0456\u044e \u044f\u043a\u0456\u0441\u043d\u043e\u0433\u043e \u043a\u0456\u043d\u043e, \u043c\u0443\u043b\u044c\u0442\u0444\u0456\u043b\u044c\u043c\u0456\u0432, \u0442\u0435\u043b\u0435\u0441\u0435\u0440\u0456\u0430\u043b\u0456\u0432 \u0442\u0430 \u0440\u0456\u0437\u043d\u043e\u043c\u0430\u043d\u0456\u0442\u043d\u0438\u0445 \u0442\u0435\u043b\u0435\u0448\u043e\u0443 \u0432 \u044f\u043a\u0456\u0441\u043d\u043e\u043c\u0443 \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u043c\u0443 \u043f\u0435\u0440\u0435\u043a\u043b\u0430\u0434\u0456. \u0422\u043e\u0436, \u0443 \u0434\u043e\u0431\u0440\u0438\u0439 \u0448\u043b\u044f\u0445 \u0434\u043e\u0440\u043e\u0433\u0456 \u043a\u043e\u043d\u0444\u0456\u0434\u0435\u043d\u0442\u0438!.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/EneyidaProvider.cs3",
+        "name": "EneyidaProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=hentaiukr.com&sz=%size%",
+        "fileHash": "sha256-99353d8ae48fd1fce38e525105b2c3674fde9f7ae1ff3cd15b67eb3bc8dad655",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 23088,
+        "status": 0,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "NSFW"
+        ],
+        "version": 7,
+        "internalName": "HentaiUkrProvider",
+        "description": "\u0421\u0430\u0439\u0442 \u0432\u0438\u043a\u043e\u043d\u0430\u043d\u0438\u0439 \u043d\u0430 \u043d\u0435\u043a\u043e\u043c\u0435\u0440\u0446\u0456\u0439\u043d\u0456\u0439 \u043e\u0441\u043d\u043e\u0432\u0456 \u0437 \u0432\u0456\u0440\u043e\u044e \u0443 \u0423\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u0443 \u0441\u043f\u0456\u043b\u044c\u043d\u043e\u0442\u0443.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/HentaiUkrProvider.cs3",
+        "name": "HentaiUkrProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=kinostrain.com&sz=%size%",
+        "fileHash": "sha256-e9b3c36344ef3c75295e2141998e5b4b8671b47b2f698012e16df35eed196522",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 44793,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix",
+            "Partizanin"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Cartoon",
+            "Movie",
+            "Anime"
+        ],
+        "version": 3,
+        "internalName": "KinostrainProvider",
+        "description": "kinostrain \u2014 \u0414\u0438\u0432\u0438\u0441\u044c \u0444\u0456\u043b\u044c\u043c\u0438 \u0456 \u0441\u0435\u0440\u0456\u0430\u043b\u0438 \u043e\u043d\u043b\u0430\u0439\u043d \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u044e \u0431\u0435\u0437\u043a\u043e\u0448\u0442\u043e\u0432\u043d\u043e \u0442\u0430 \u0443 HD \u044f\u043a\u043e\u0441\u0442\u0456. \u041d\u043e\u0432\u0438\u043d\u043a\u0438 2025\u20132026, \u0431\u043e\u0439\u043e\u0432\u0438\u043a\u0438, \u043a\u043e\u043c\u0435\u0434\u0456\u0457, \u043c\u0435\u043b\u043e\u0434\u0440\u0430\u043c\u0438 \u0442\u0430 \u0430\u043d\u0456\u043c\u0435.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/KinostrainProvider.cs3",
+        "name": "KinostrainProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=kinotron.top&sz=%size%",
+        "fileHash": "sha256-c41d59b0e84aff9b2fb7ad4f792699bc8a9b5f60631129481a9c4e8fddf476e9",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 27119,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Cartoon",
+            "TvSeries",
+            "Movie",
+            "Anime"
+        ],
+        "version": 20,
+        "internalName": "KinoTronProvider",
+        "description": "\u0422\u0432\u0456\u0439 KinoTron, \u0434\u0435 \u0444\u0456\u043b\u044c\u043c\u0438 \u0437\u0430\u0432\u0436\u0434\u0438 \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u044e.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/KinoTronProvider.cs3",
+        "name": "KinoTronProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=kinovezha.com&sz=%size%",
+        "fileHash": "sha256-27e0971878a1bd70d44c3e4d5e0eaabe108ca666826e306a56c3fbdc5cc758d7",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 29193,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Cartoon",
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 14,
+        "internalName": "KinoVezhaProvider",
+        "description": "\u041d\u0430\u0448\u0430 \u043c\u0435\u0442\u0430 \u2014 \u043f\u043e\u043f\u0443\u043b\u044f\u0440\u0438\u0437\u0430\u0446\u0456\u044f \u043d\u0430\u0448\u043e\u0457 \u0440\u0456\u0434\u043d\u043e\u0457 \u043c\u043e\u0432\u0438, \u0448\u043b\u044f\u0445\u043e\u043c \u0437\u0431\u043e\u0440\u0443 \u0432 \u043e\u0434\u043d\u043e\u043c\u0443 \u043c\u0456\u0441\u0446\u0456 \u0432\u0435\u043b\u0438\u0447\u0435\u0437\u043d\u043e\u0457 \u043a\u043e\u043b\u0435\u043a\u0446\u0456\u0457 \u043d\u0430\u0439\u043a\u0440\u0430\u0449\u0438\u0445 \u0456 \u043d\u0430\u0439\u043f\u043e\u043f\u0443\u043b\u044f\u0440\u043d\u0456\u0448\u0438\u0445 \u0444\u0456\u043b\u044c\u043c\u0456\u0432, \u0441\u0435\u0440\u0456\u0430\u043b\u0456\u0432, \u043c\u0443\u043b\u044c\u0442\u0444\u0456\u043b\u044c\u043c\u0456\u0432 \u0442\u0430 \u043c\u0443\u043b\u044c\u0442\u0441\u0435\u0440\u0456\u0430\u043b\u0456\u0432 \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u044e \u043c\u043e\u0432\u043e\u044e, \u044f\u043a\u0456 \u0432\u0438 \u043c\u043e\u0436\u0435\u0442\u0435 \u0434\u0438\u0432\u0438\u0442\u0438\u0441\u044f \u043e\u043d\u043b\u0430\u0439\u043d \u0432 HD \u044f\u043a\u043e\u0441\u0442\u0456 \u0431\u0435\u0437\u043a\u043e\u0448\u0442\u043e\u0432\u043d\u043e. \u041f\u0440\u0438\u0454\u043c\u043d\u043e\u0433\u043e \u043f\u0435\u0440\u0435\u0433\u043b\u044f\u0434\u0443!",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/KinoVezhaProvider.cs3",
+        "name": "KinoVezhaProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=klonua.com&sz=%size%",
+        "fileHash": "sha256-402b032798c7ab6293b9550a478ea6fa95b0351608083a84cbe27e499e583609",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 40340,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "TvSeries",
+            "Cartoon",
+            "Movie"
+        ],
+        "version": 25,
+        "internalName": "KlonTVProvider",
+        "description": "\u041a\u043e\u043c\u0430\u043d\u0434\u0430 Klon.TV \u0441\u0442\u0432\u043e\u0440\u0438\u043b\u0430 \u0431\u0435\u0437\u043a\u043e\u0448\u0442\u043e\u0432\u043d\u0438\u0439 \u043e\u043d\u043b\u0430\u0439\u043d-\u0441\u0435\u0440\u0432\u0456\u0441, \u0449\u043e\u0431 \u043a\u043e\u0436\u0435\u043d \u043d\u0430\u0448 \u0433\u043b\u044f\u0434\u0430\u0447 \u0437 \u043b\u0435\u0433\u043a\u0456\u0441\u0442\u044e \u0442\u0430 \u0431\u0435\u0437 \u0437\u0430\u0439\u0432\u0438\u0445 \u0441\u0443\u043f\u0435\u0440\u0435\u0447\u043e\u043a \u0432\u0438\u0431\u0440\u0430\u0432 \u0446\u0456\u043a\u0430\u0432\u0438\u0439 \u0444\u0456\u043b\u044c\u043c, \u0430\u0431\u043e \u043e\u0434\u0440\u0430\u0437\u0443 \u043f\u0440\u043e\u0434\u043e\u0432\u0436\u0438\u0432 \u0434\u0438\u0432\u0438\u0442\u0438\u0441\u044f \u0443\u043b\u044e\u0431\u043b\u0435\u043d\u0438\u0439 \u0441\u0435\u0440\u0456\u0430\u043b. \u041c\u0438\u043d\u0443\u043b\u0430 \u0442\u0430 \u043f\u043e\u0440\u0430, \u043a\u043e\u043b\u0438 \u0442\u0440\u0435\u0431\u0430 \u0441\u0442\u0435\u0436\u0438\u0442\u0438 \u0437\u0430 \u0430\u0444\u0456\u0448\u0430\u043c\u0438 \u0442\u0432\u043e\u0433\u043e \u043c\u0456\u0441\u0442\u0430, \u0456 \u0432\u0433\u0430\u0434\u0443\u0432\u0430\u0442\u0438 \u044f\u043a\u0456\u0441\u0442\u044c \u043c\u0430\u0439\u0431\u0443\u0442\u043d\u044c\u043e\u0457 \u0441\u0442\u0440\u0456\u0447\u043a\u0438. \u0422\u0430\u043a\u043e\u0436 \u0432\u0436\u0435 \u043c\u043e\u0436\u043d\u0430 \u0437\u0430\u0431\u0443\u0442\u0438 \u043f\u0440\u043e \u0442\u0440\u0430\u0442\u0443 \u0447\u0430\u0441\u0443 \u043d\u0430 \u0434\u043e\u0432\u0433\u0443 \u0434\u043e\u0440\u043e\u0433\u0443 \u0432 \u043a\u0456\u043d\u043e\u0442\u0435\u0430\u0442\u0440, \u043f\u0456\u0432\u0433\u043e\u0434\u0438\u043d\u043d\u043e\u0433\u043e \u043f\u0435\u0440\u0435\u0433\u043b\u044f\u0434\u0443 \u0442\u0440\u0435\u0439\u043b\u0435\u0440\u0456\u0432 \u043f\u0435\u0440\u0435\u0434 \u043f\u043e\u043a\u0430\u0437\u043e\u043c, \u0441\u0443\u0441\u0456\u0434\u0430\u043c\u0438, \u0449\u043e \u0447\u0430\u0432\u043a\u0430\u044e\u0442\u044c, \u044f\u043a\u0438\u043c \u043d\u0435 \u0437\u0440\u043e\u0437\u0443\u043c\u0456\u0442\u0438, \u0449\u043e \u0444\u0456\u043b\u044c\u043c \u0442\u0440\u0435\u0431\u0430 \u0456\u043d\u043e\u0434\u0456 \u0439 \u0441\u043b\u0443\u0445\u0430\u0442\u0438, \u0430 \u043d\u0435 \u0442\u0456\u043b\u044c\u043a\u0438 \u0434\u0438\u0432\u0438\u0442\u0438\u0441\u044f. \u0412\u0438\u0431\u0440\u0430\u0432\u0448\u0438 \u043d\u0430\u0448 \u0441\u0435\u0440\u0432\u0456\u0441 \u0434\u043b\u044f \u043f\u0435\u0440\u0435\u0433\u043b\u044f\u0434\u0443 \u0444\u0456\u043b\u044c\u043c\u0456\u0432 \u043e\u043d\u043b\u0430\u0439\u043d \u0431\u0435\u0437\u043a\u043e\u0448\u0442\u043e\u0432\u043d\u043e, \u0432\u0438 \u0431\u0443\u0434\u0435\u0442\u0435 \u043f\u0440\u0438\u0454\u043c\u043d\u043e \u0437\u0434\u0438\u0432\u043e\u0432\u0430\u043d\u0456: \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u0435 \u043e\u0437\u0432\u0443\u0447\u0435\u043d\u043d\u044f, \u043f\u0435\u0440\u0435\u0433\u043b\u044f\u0434 \u0431\u0435\u0437 \u0440\u0435\u0454\u0441\u0442\u0440\u0430\u0446\u0456\u0457, \u043d\u0456\u044f\u043a\u043e\u0457 \u0440\u0435\u043a\u043b\u0430\u043c\u0438 \u043d\u0430 \u0432\u0435\u0441\u044c \u0435\u043a\u0440\u0430\u043d, \u0456 \u0431\u0430\u0433\u0430\u0442\u043e \u0456\u043d\u0448\u0438\u0445 \u0446\u0456\u043a\u0430\u0432\u0438\u0445 \u043c\u043e\u0436\u043b\u0438\u0432\u043e\u0441\u0442\u0435\u0439. Klon.TV - \u0446\u0456\u043d\u0443\u0454 \u043a\u043e\u0436\u043d\u043e\u0433\u043e \u0433\u043b\u044f\u0434\u0430\u0447\u0430, \u0456 \u0437\u0440\u043e\u0431\u0438\u0442\u044c \u0432\u0441\u0435 \u043c\u043e\u0436\u043b\u0438\u0432\u0435, \u0449\u043e\u0431 \u0412\u0438 \u0434\u043e \u043d\u0430\u0441 \u043f\u043e\u0432\u0435\u0440\u043d\u0443\u043b\u0438\u0441\u044f:).",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/KlonTVProvider.cs3",
+        "name": "KlonTVProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=serialno.tv&sz=%size%",
+        "fileHash": "sha256-3cf2b019d204614b6d4604c9f321b3926b2243f062225ad2b749c653758f8336",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 27393,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Cartoon",
+            "TvSeries"
+        ],
+        "version": 13,
+        "internalName": "SerialnoProvider",
+        "description": "\u0412\u0456\u0434\u043a\u0440\u0438\u0432\u0430\u0454\u043c\u043e \u0441\u0432\u0456\u0442 \u0441\u0435\u0440\u0456\u0430\u043b\u0456\u0432, \u0444\u0435\u043d\u0442\u0435\u0437\u0456, \u043c\u0456\u0441\u0442\u0438\u043a\u0438, \u0435\u043a\u0448\u043d\u0443, \u0434\u0440\u0430\u043c\u0438 \u0442\u0430 \u0449\u0435 \u0431\u0435\u0437\u043b\u0456\u0447\u0456 \u0456\u043d\u0448\u0438\u0445 \u0436\u0430\u043d\u0440\u0456\u0432 \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u044e \u043c\u043e\u0432\u043e\u044e - \u0432\u0441\u0435 \u0446\u0435 \u0421\u0435\u0440\u0456\u0430\u043b\u044c\u043d\u043e.\u0422\u0412. \u041c\u043e\u0436\u043d\u0430 \u0431\u0430\u0433\u0430\u0442\u043e \u0447\u043e\u0433\u043e \u043f\u0438\u0441\u0430\u0442\u0438, \u0430\u043b\u0435 \u0441\u0435\u043d\u0441\u0443 \u043e\u0441\u043e\u0431\u043b\u0438\u0432\u043e \u043d\u0435\u043c\u0430\u0454. \u0412\u0438 \u0442\u0443\u0442, \u0430 \u0437\u043d\u0430\u0447\u0438\u0442\u044c \u043f\u0440\u0438\u0439\u0448\u043b\u0438 \u0434\u0438\u0432\u0438\u0442\u0438\u0441\u044f \u0441\u0435\u0440\u0456\u0430\u043b\u0438. \u0422\u043e \u0436, \u0432\u043f\u0435\u0440\u0435\u0434!:)",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/SerialnoProvider.cs3",
+        "name": "SerialnoProvider"
+    },
+    {
+        "iconUrl": "https://simpsonsua.tv/templates/simpsonsua/images/favicon.ico",
+        "fileHash": "sha256-0ea31a7d7e2f105544b744a8e48eca29459c78f2ec3b6c91767abeead510941d",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 54663,
+        "status": 3,
+        "language": "uk",
+        "authors": [
+            "deleteBlack666"
+        ],
+        "tvTypes": [
+            "Cartoon",
+            "TvSeries"
+        ],
+        "version": 10,
+        "internalName": "SimpsonsUATvProvider",
+        "description": "\u0421\u0430\u0439\u0442 \u0421\u0406\u041c\u041f\u0421\u041e\u041d\u0418 UA - \u043d\u0430 \u044f\u043a\u043e\u043c\u0443 \u043c\u043e\u0436\u043d\u0430 \u0434\u0438\u0432\u0438\u0442\u0438\u0441\u044f \u0421\u0456\u043c\u043f\u0441\u043e\u043d\u0438 \u0432\u0441\u0456 \u0441\u0435\u0437\u043e\u043d\u0438  \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u044e \u043c\u043e\u0432\u043e\u044e \u043e\u043d\u043b\u0430\u0439\u043d",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/SimpsonsUATvProvider.cs3",
+        "name": "SimpsonsUATvProvider"
+    },
+    {
+        "fileHash": "sha256-8f393d2aaeefab4c7cc13d6c20490c37635506d3680719520e46c4fd92c77d41",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 174789,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Others"
+        ],
+        "version": 5,
+        "internalName": "SyncPlugin",
+        "description": "\u0421\u0438\u043d\u0445\u0440\u043e\u043d\u0456\u0437\u0430\u0446\u0456\u044f CloudStream \u043c\u0456\u0436 \u043f\u0440\u0438\u0441\u0442\u0440\u043e\u044f\u043c\u0438 (\u0437\u0430\u043a\u043b\u0430\u0434\u043a\u0438, \u043f\u0440\u043e\u0434\u043e\u0432\u0436\u0435\u043d\u043d\u044f \u043f\u0435\u0440\u0435\u0433\u043b\u044f\u0434\u0443, \u043d\u0430\u043b\u0430\u0448\u0442\u0443\u0432\u0430\u043d\u043d\u044f, \u043f\u043e\u0448\u0443\u043a, \u0440\u043e\u0437\u0448\u0438\u0440\u0435\u043d\u043d\u044f). \u041f\u0440\u0430\u0446\u044e\u0454 \u0437 \u0432\u043b\u0430\u0441\u043d\u0438\u043c \u0441\u0435\u0440\u0432\u0435\u0440\u043e\u043c CloudStream Sync Server.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/SyncPlugin.cs3",
+        "name": "SyncPlugin"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=uafix.net&sz=%size%",
+        "fileHash": "sha256-a24f0fa62b0a218e91370adf68bba4b1d06f4600e4433c980ffb274c046b09b1",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 53416,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "Cartoon",
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 27,
+        "internalName": "UAFlixProvider",
+        "description": "UAFLIX - \u0444\u0456\u043b\u044c\u043c\u0438 \u0456 \u0441\u0435\u0440\u0456\u0430\u043b\u0438 NETFLIX \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u044e",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/UAFlixProvider.cs3",
+        "name": "UAFlixProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=uakino.cx&sz=%size%",
+        "fileHash": "sha256-83143e232e726a4de8462f36024bf031b6e529536e6d95b1a848ecf0a10d99d3",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 42343,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "\u0412'\u044f\u0437\u0435\u043d\u044c \u0421\u0432\u043e\u0431\u043e\u0434\u0438"
+        ],
+        "tvTypes": [
+            "Anime",
+            "Cartoon",
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 4,
+        "internalName": "UaKinoCXProvider",
+        "description": "\u0414\u0438\u0432\u0438\u0442\u0438\u0441\u044f \u0444\u0456\u043b\u044c\u043c\u0438 \u0442\u0430 \u0441\u0435\u0440\u0456\u0430\u043b\u0438 \u043e\u043d\u043b\u0430\u0439\u043d \u0432 HD 720 - 1080 \u044f\u043a\u043e\u0441\u0442\u0456. \u0423 \u043d\u0430\u0441 \u043c\u043e\u0436\u043d\u0430 \u0434\u0438\u0432\u0438\u0442\u0438\u0441\u044f \u043a\u0456\u043d\u043e \u043e\u043d\u043b\u0430\u0439\u043d \u0431\u0435\u0437\u043a\u043e\u0448\u0442\u043e\u0432\u043d\u043e, \u0443 \u0432\u0438\u0441\u043e\u043a\u0456\u0439 \u044f\u043a\u043e\u0441\u0442\u0456 \u0442\u0430 \u0437 \u044f\u043a\u0456\u0441\u043d\u0438\u043c \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u0438\u043c \u0434\u0443\u0431\u043b\u044f\u0436\u0435\u043c",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/UaKinoCXProvider.cs3",
+        "name": "UaKinoCXProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=uakino.club&sz=%size%",
+        "fileHash": "sha256-b8b1fccbf88f8de402f608951e9d74362c1954426d52bfb1dde7bb3663023a4d",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 57037,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "TvSeries",
+            "Movie",
+            "AsianDrama"
+        ],
+        "version": 39,
+        "internalName": "UakinoProvider",
+        "description": "\u0414\u0438\u0432\u0456\u0442\u044c\u0441\u044f \u0444\u0456\u043b\u044c\u043c\u0438 \u0442\u0430 \u0441\u0435\u0440\u0456\u0430\u043b\u0438 \u043e\u043d\u043b\u0430\u0439\u043d \u0432 HD \u044f\u043a\u043e\u0441\u0442\u0456. \u0423 \u043d\u0430\u0441 \u043c\u043e\u0436\u043d\u0430 \u0434\u0438\u0432\u0438\u0442\u0438\u0441\u044f \u043a\u0456\u043d\u043e \u043e\u043d\u043b\u0430\u0439\u043d \u0431\u0435\u0437\u043a\u043e\u0448\u0442\u043e\u0432\u043d\u043e, \u0443 \u0432\u0438\u0441\u043e\u043a\u0456\u0439 \u044f\u043a\u043e\u0441\u0442\u0456 \u0442\u0430 \u0437 \u044f\u043a\u0456\u0441\u043d\u0438\u043c \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u0438\u043c \u0434\u0443\u0431\u043b\u044f\u0436\u0435\u043c.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/UakinoProvider.cs3",
+        "name": "UakinoProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=uaserials.pro&sz=%size%",
+        "fileHash": "sha256-2b9e884bfb7bd158cce096532a1c9bc10a9e78a5c63a4f7b85f9ddd7ab611d6e",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 57818,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "Cartoon",
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 37,
+        "internalName": "UASerialsProProvider",
+        "description": "UASerials.pro \u2014 \u0442\u0432\u043e\u0457 \u0443\u043b\u044e\u0431\u043b\u0435\u043d\u0456 \u0441\u0435\u0440\u0456\u0430\u043b\u0438 \u0443\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u043e\u044e \u043c\u043e\u0432\u043e\u044e \u043e\u043d\u043b\u0430\u0439\u043d.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/UASerialsProProvider.cs3",
+        "name": "UASerialsProProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=ufdub.com&sz=%size%",
+        "fileHash": "sha256-edd0842d72f47d775c074da6f50525eaaf79b9ae390f66275c648b1c9ff98d55",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 17378,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "AsianDrama",
+            "Cartoon",
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 15,
+        "internalName": "UFDubProvider",
+        "description": "UFDUB.com - \u0426\u0435 \u043a\u043e\u043c\u0430\u043d\u0434\u0430 \u043b\u044e\u0431\u0438\u0442\u0435\u043b\u0456\u0432, \u0449\u043e \u043e\u0437\u0432\u0443\u0447\u0443\u044e\u0442\u044c \u0437 \u0434\u0443\u0448\u0435\u044e \u0442\u0435, \u0449\u043e \u0431\u0430\u0436\u0430\u044e\u0442\u044c \u0433\u043b\u044f\u0434\u0430\u0447\u0456 \u0439 \u0443\u0447\u0430\u0441\u043d\u0438\u043a\u0438 \u043f\u0440\u043e\u0454\u043a\u0442\u0443! \ud83e\udde1",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/UFDubProvider.cs3",
+        "name": "UFDubProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=unimay.media&sz=%size%",
+        "fileHash": "sha256-9d7b4be433f32d42f144e855037b1a7b23849978680e7444ca8f91cf40609cb0",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/CakesTwix/cloudstream-extensions-uk",
+        "fileSize": 32751,
+        "status": 1,
+        "language": "uk",
+        "authors": [
+            "CakesTwix"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie"
+        ],
+        "version": 13,
+        "internalName": "UnimayProvider",
+        "description": "Unimay Media \u0454 \u043e\u0434\u043d\u0456\u0454\u044e \u0437 \u043f\u0440\u043e\u0432\u0456\u0434\u043d\u0438\u0445 \u043a\u043e\u043c\u0430\u043d\u0434, \u0449\u043e \u0441\u043f\u0435\u0446\u0456\u0430\u043b\u0456\u0437\u0443\u0454\u0442\u044c\u0441\u044f \u043d\u0430 \u043b\u043e\u043a\u0430\u043b\u0456\u0437\u0430\u0446\u0456\u0457 \u0442\u0430 \u043e\u0437\u0432\u0443\u0447\u0435\u043d\u043d\u0456 \u0430\u043d\u0456\u043c\u0435 \u0434\u043b\u044f \u0443\u043a\u0440\u0430\u0457\u043d\u043e\u043c\u043e\u0432\u043d\u043e\u0457 \u0430\u0443\u0434\u0438\u0442\u043e\u0440\u0456\u0457.",
+        "url": "https://raw.githubusercontent.com/CakesTwix/cloudstream-extensions-uk/builds/UnimayProvider.cs3",
+        "name": "UnimayProvider"
+    }
+]
