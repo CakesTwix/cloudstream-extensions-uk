@@ -22,6 +22,7 @@ import com.lagradost.cloudstream3.utils.AppContextUtils.setDefaultFocus
 import com.lagradost.cloudstream3.utils.DataStore.getDefaultSharedPrefs
 import com.lagradost.cloudstream3.utils.DataStore.getSharedPrefs
 import ua.CakesTwix.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,6 +32,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
 
 class SyncSettings(private val plugin: CloudSyncPlugin) {
@@ -40,6 +42,8 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
     private val packageName = BuildConfig.LIBRARY_PACKAGE_NAME
     private var dialog: BottomSheetDialog? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val deviceAdminCoordinator = SyncDeviceAdminCoordinator()
+    private val deviceListRefreshGates = WeakHashMap<View, SyncDeviceListRefreshGate>()
 
     fun show(context: Context) {
         val inflater = LayoutInflater.from(context)
@@ -178,8 +182,8 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
             backupCb.makeTvCompatible()
             restoreCb.makeTvCompatible()
 
-            backupCb.isChecked = currentCreds.isBackupEnabled(cat)
-            restoreCb.isChecked = currentCreds.isRestoreEnabled(cat)
+            backupCb.isChecked = currentCreds.isCategoryBackupEnabled(cat)
+            restoreCb.isChecked = currentCreds.isCategoryRestoreEnabled(cat)
 
             val listener = { _: android.widget.CompoundButton, _: Boolean ->
                 val creds = sm.creds ?: SyncCreds()
@@ -191,6 +195,7 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
                     SyncCategory.SETTINGS -> { creds.backupSettings = backupCb.isChecked; creds.restoreSettings = restoreCb.isChecked }
                 }
                 sm.creds = creds
+                plugin.onSyncSettingsChanged(context)
             }
             backupCb.setOnCheckedChangeListener { b, c -> listener(b, c) }
             restoreCb.setOnCheckedChangeListener { b, c -> listener(b, c) }
@@ -201,8 +206,9 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
         updateStatusCard(settings, context)
         updateDisconnectButton(settings, context, inflater)
 
+        val initialRefreshIntent = deviceAdminCoordinator.currentIntent()
         scope.launch {
-            refreshDevicesList(settings, inflater)
+            refreshDevicesList(settings, inflater, queuedIntent = initialRefreshIntent)
             updateSyncInfo(settings, context)
         }
 
@@ -211,10 +217,35 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
 
     // ----------------------------------------------------------------------- //
 
+    private fun clearLocalConnection(root: View, context: Context, inflater: LayoutInflater) {
+        sm.creds = null
+        deviceListRefreshGates.getOrPut(root) { SyncDeviceListRefreshGate() }.nextGeneration()
+        updateStatusCard(root, context)
+        root.findView<TextView>("last_sync_info").text = ""
+        updateDisconnectButton(root, context, inflater)
+        replaceDevicesList(
+            rootView = root,
+            inflater = inflater,
+            creds = null,
+            result = null,
+            explicitRegistrationFailed = false,
+        )
+    }
+
+    private suspend fun removeDeviceBestEffort(
+        remove: suspend () -> Pair<Boolean, String?>,
+    ): Pair<Boolean, String?> = try {
+        remove()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false to null
+    }
+
     @SuppressLint("SetTextI18n")
     private fun updateDisconnectButton(root: View, context: Context, inflater: LayoutInflater) {
         val btn = root.findView<Button>("disconnect_btn")
-        val creds = sm.creds
+        val creds = sm.creds?.copy()
         if (creds == null || !creds.isLoggedIn()) {
             btn.visibility = View.GONE
             return
@@ -223,16 +254,33 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
         btn.setOnClickListener {
             AlertDialog.Builder(context)
                 .setTitle("Відключити пристрій")
-                .setMessage("Видалити цей пристрій (${creds.deviceName ?: Build.MODEL}) з сервера? Локальні дані залишаться.")
+                .setMessage("Локальне підключення буде завершено. Видалення запису пристрою із сервера виконується за можливості.")
                 .setPositiveButton("Відключити") { _, _ ->
+                    val disconnectIntent = beginSyncDeviceLocalFirstDisconnect(
+                        coordinator = deviceAdminCoordinator,
+                        currentCredentials = { sm.creds },
+                        snapshot = creds,
+                        clearLocalCredentials = {
+                            clearLocalConnection(root, context, inflater)
+                        },
+                    ) ?: return@setPositiveButton
                     scope.launch {
-                        val res = SyncNetwork.deregisterThisDevice()
-                        sm.creds = null
-                        showToast("Пристрій відключено: ${res.second ?: "OK"}")
-                        updateStatusCard(root, context)
-                        updateSyncInfo(root, context)
-                        updateDisconnectButton(root, context, inflater)
-                        refreshDevicesList(root, inflater)
+                        val outcome = finishSyncDeviceLocalFirstDisconnect(
+                            coordinator = deviceAdminCoordinator,
+                            currentCredentials = { sm.creds },
+                            intent = disconnectIntent,
+                            removeServerRecord = { captured ->
+                                removeDeviceBestEffort {
+                                    SyncNetwork.deregisterThisDevice(captured)
+                                }
+                            },
+                            onCurrentAccount = { removal ->
+                                showToast(deviceDisconnectStatusMessage(removal.first))
+                            },
+                        )
+                        if (outcome == SyncDeviceDisconnectOutcome.COMPLETED) {
+                            refreshDisconnectedDevicesList(root, inflater)
+                        }
                     }
                 }
                 .setNegativeButton("Скасувати") { d, _ -> d.dismiss() }
@@ -308,7 +356,7 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
         val tokenInput = credsView.findView<EditText>("sync_token")
         val generateBtn = credsView.findView<Button>("generate_key_btn")
 
-        val current = sm.creds ?: SyncCreds()
+        val current = sm.creds?.copy() ?: SyncCreds()
         deviceNameInput.setText(current.deviceName ?: Build.MODEL)
         serverUrlInput.setText(current.serverUrl)
         tokenInput.setText(current.token)
@@ -332,8 +380,7 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
 
                 // TODO: Вимагати HTTPS, крім явно ввімкненого локального
                 // режиму налагодження, бо цей URL передає bearer-токен.
-                val deviceId = current.deviceId
-                    ?: SyncNetwork.getDeviceId(packageName, context)
+                val deviceId = SyncNetwork.getDeviceId(packageName, context)
 
                 val newCreds = current.copy(
                     serverUrl = url,
@@ -341,26 +388,73 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
                     deviceName = if (devName.isEmpty()) Build.MODEL else devName,
                     deviceId = deviceId,
                 )
-                sm.creds = newCreds
-
+                val saveIntent = deviceAdminCoordinator.beginIntent()
                 scope.launch {
-                    showToast("Підключення...")
-                    SyncNetwork.registerDevice()
-                    plugin.mergeAndSyncAllCategories(context)
-                    showToast("Готово!")
+                    val registrationResult = deviceAdminCoordinator.withLockForIntent(saveIntent) {
+                        sm.creds = newCreds
+                        updateStatusCard(root, context)
+                        updateDisconnectButton(root, context, inflater)
+                        showToast("Підключення...")
+                        val registered = SyncNetwork.registerDevice(newCreds.copy())
+                        if (!deviceAdminCoordinator.isLatest(saveIntent) ||
+                            !isSameSyncDeviceAccount(sm.creds, newCreds)
+                        ) return@withLockForIntent null
+                        registered
+                    }
+                    if (!registrationResult.isLatest) return@launch
+                    val registrationSucceeded = registrationResult.value ?: return@launch
+                    if (!isSameSyncDeviceAccount(sm.creds, newCreds)) return@launch
+
+                    val syncEnabled = newCreds.isLoggedIn() && SyncCategory.entries.any {
+                        newCreds.isBackupEnabled(it) || newCreds.isRestoreEnabled(it)
+                    }
+                    if (syncEnabled) {
+                        plugin.mergeAndSyncAllCategories(context)
+                        if (!deviceAdminCoordinator.isLatest(saveIntent) ||
+                            !isSameSyncDeviceAccount(sm.creds, newCreds)
+                        ) return@launch
+                    }
+                    showToast(
+                        if (registrationSucceeded) "Готово!"
+                        else "Збережено, але не вдалося зареєструвати пристрій"
+                    )
                     updateStatusCard(root, context)
                     updateSyncInfo(root, context)
-                    refreshDevicesList(root, inflater)
+                    refreshDevicesList(
+                        root,
+                        inflater,
+                        repairAllowed = false,
+                        explicitRegistrationFailed = !registrationSucceeded,
+                        queuedIntent = saveIntent,
+                    )
                 }
             }
             .setNegativeButton("Скинути") { _, _ ->
+                val disconnectIntent = beginSyncDeviceLocalFirstDisconnect(
+                    coordinator = deviceAdminCoordinator,
+                    currentCredentials = { sm.creds },
+                    snapshot = current,
+                    clearLocalCredentials = {
+                        clearLocalConnection(root, context, inflater)
+                    },
+                ) ?: return@setNegativeButton
                 scope.launch {
-                    val deleteRes = SyncNetwork.deregisterThisDevice()
-                    sm.creds = null
-                    showToast("Відключено: ${deleteRes.second ?: "OK"}")
-                    updateStatusCard(root, context)
-                    updateSyncInfo(root, context)
-                    refreshDevicesList(root, inflater)
+                    val outcome = finishSyncDeviceLocalFirstDisconnect(
+                        coordinator = deviceAdminCoordinator,
+                        currentCredentials = { sm.creds },
+                        intent = disconnectIntent,
+                        removeServerRecord = { captured ->
+                            removeDeviceBestEffort {
+                                SyncNetwork.deregisterThisDevice(captured)
+                            }
+                        },
+                        onCurrentAccount = { removal ->
+                            showToast(deviceDisconnectStatusMessage(removal.first))
+                        },
+                    )
+                    if (outcome == SyncDeviceDisconnectOutcome.COMPLETED) {
+                        refreshDisconnectedDevicesList(root, inflater)
+                    }
                 }
             }
             .show()
@@ -373,14 +467,21 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
             showToast("Спочатку налаштуйте облікові дані")
             return
         }
+        val refreshIntent = deviceAdminCoordinator.currentIntent()
         scope.launch {
             try {
-                SyncLog.d("manual sync requested (server=${creds.serverUrl}, backup=${creds.backupDevice}, restore=${creds.restoreDevice})")
+                SyncLog.d("manual sync requested (backup=${creds.backupDevice}, restore=${creds.restoreDevice})")
                 showToast("Синхронізація...")
                 plugin.mergeAndSyncAllCategories(context)
                 showToast("Готово!")
                 updateSyncInfo(root, context)
-                refreshDevicesList(root, LayoutInflater.from(context))
+                refreshDevicesList(
+                    root,
+                    LayoutInflater.from(context),
+                    queuedIntent = refreshIntent,
+                )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 showToast("Помилка: ${e.message}")
             }
@@ -390,20 +491,132 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
     // ----------------------------------------------------------------------- //
 
     @SuppressLint("SetTextI18n")
-    private suspend fun refreshDevicesList(rootView: View, inflater: LayoutInflater) {
+    private suspend fun refreshDevicesList(
+        rootView: View,
+        inflater: LayoutInflater,
+        repairAllowed: Boolean = true,
+        explicitRegistrationFailed: Boolean = false,
+        queuedIntent: Long = deviceAdminCoordinator.currentIntent(),
+    ) {
+        if (!deviceAdminCoordinator.isLatest(queuedIntent)) return
+        val creds = sm.creds?.copy()
+        val isIntentCurrent = { deviceAdminCoordinator.isLatest(queuedIntent) }
+        val gate = deviceListRefreshGates.getOrPut(rootView) { SyncDeviceListRefreshGate() }
+        refreshSyncDeviceListIfLatest(
+            gate = gate,
+            isIntentCurrent = isIntentCurrent,
+            load = {
+                if (creds == null || !creds.isLoggedIn()) {
+                    SyncDeviceListLoadOutcome.Current(null)
+                } else {
+                    loadSyncDeviceListUnderAdminLock(
+                        coordinator = deviceAdminCoordinator,
+                        currentCredentials = { sm.creds },
+                        snapshot = creds,
+                        queuedIntent = queuedIntent,
+                    ) {
+                        loadSyncDevicesWithRepair(
+                            currentDeviceId = creds.deviceId.orEmpty(),
+                            repairAllowed = repairAllowed,
+                            fetchDevices = {
+                                if (isIntentCurrent() && isSameSyncDeviceAccount(sm.creds, creds)) {
+                                    SyncNetwork.fetchDevices(creds)
+                                } else {
+                                    null
+                                }
+                            },
+                            registerCurrent = {
+                                isIntentCurrent() && isSameSyncDeviceAccount(sm.creds, creds) &&
+                                    SyncNetwork.registerDevice(creds)
+                            },
+                        )
+                    }
+                }
+            },
+            isAccountCurrent = {
+                isIntentCurrent() && if (creds != null && creds.isLoggedIn()) {
+                    isSameSyncDeviceAccount(sm.creds, creds)
+                } else {
+                    sm.creds?.isLoggedIn() != true
+                }
+            },
+            replace = { result ->
+                replaceDevicesList(
+                    rootView = rootView,
+                    inflater = inflater,
+                    creds = creds,
+                    result = result,
+                    explicitRegistrationFailed = explicitRegistrationFailed,
+                )
+            },
+        )
+    }
+
+    private suspend fun refreshDisconnectedDevicesList(
+        rootView: View,
+        inflater: LayoutInflater,
+    ) {
+        val queuedIntent = deviceAdminCoordinator.currentIntent()
+        val isIntentCurrent = { deviceAdminCoordinator.isLatest(queuedIntent) }
+        val gate = deviceListRefreshGates.getOrPut(rootView) { SyncDeviceListRefreshGate() }
+        refreshSyncDeviceListIfLatest(
+            gate = gate,
+            isIntentCurrent = isIntentCurrent,
+            load = { SyncDeviceListLoadOutcome.Current(Unit) },
+            isAccountCurrent = { isIntentCurrent() && sm.creds == null },
+            replace = {
+                replaceDevicesList(
+                    rootView = rootView,
+                    inflater = inflater,
+                    creds = null,
+                    result = null,
+                    explicitRegistrationFailed = false,
+                )
+            },
+        )
+    }
+
+    @SuppressLint("SetTextI18n")
+    private fun replaceDevicesList(
+        rootView: View,
+        inflater: LayoutInflater,
+        creds: SyncCreds?,
+        result: DeviceListRepairResult?,
+        explicitRegistrationFailed: Boolean,
+    ) {
         val devicesListLayout = rootView.findView<LinearLayout>("devices_list")
         devicesListLayout.removeAllViews()
-        val creds = sm.creds ?: run {
-            devicesListLayout.addView(emptyDevicesHint(inflater))
+        if (creds == null || !creds.isLoggedIn()) {
+            devicesListLayout.addView(
+                emptyDevicesHint(inflater, "Підключіть сервер, щоб переглянути пристрої")
+            )
             return
         }
-        val devices = SyncNetwork.fetchDevices()
-        if (devices.isNullOrEmpty()) {
-            devicesListLayout.addView(emptyDevicesHint(inflater))
-            return
-        }
+
+        val deviceResult = checkNotNull(result)
         val ctx = rootView.context
-        devices.forEach { device ->
+        val statusMessage = deviceListStatusMessage(
+            deviceResult.failure,
+            explicitRegistrationFailed,
+        )
+        if (statusMessage != null) {
+            devicesListLayout.addView(emptyDevicesHint(inflater, statusMessage, isError = true))
+        }
+        if (deviceResult.devices.isEmpty() && statusMessage == null) {
+            devicesListLayout.addView(emptyDevicesHint(inflater))
+        }
+        if (deviceResult.devices.isNotEmpty()) {
+            val activityHint = TextView(ctx).apply {
+                text = "Активність оновлюється сервером під час з'єднання, може відставати до 60 с і не є часом останньої синхронізації."
+                textSize = 12f
+                setPadding(16, 8, 16, 12)
+                setTextColor(0x99999999.toInt())
+            }
+            devicesListLayout.addView(activityHint)
+        }
+
+        val nowMillis = System.currentTimeMillis()
+        deviceResult.devices.forEach { device ->
             val isCurrent = device.deviceId == creds.deviceId
             val deviceView = getLayout("sync_device", inflater, null)
             val nameText = deviceView.findView<TextView>("device_name")
@@ -416,9 +629,7 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
             )
 
             nameText.text = device.name + if (isCurrent) " (цей пристрій)" else ""
-            lastSeenText.text = if (device.lastActive > 0) {
-                "Був у мережі: " + formatTimeAgo(System.currentTimeMillis() - (device.lastActive * 1000).toLong())
-            } else "Невідомо"
+            lastSeenText.text = formatDeviceActivity(device.lastActive, nowMillis)
 
             if (dot != null) {
                 dot.setBackgroundColor(
@@ -429,20 +640,69 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
             removeBtn.setOnClickListener {
                 AlertDialog.Builder(ctx)
                     .setTitle("Видалити пристрій")
-                    .setMessage("Видалити '${device.name}' з мережі синхронізації?")
+                    .setMessage(
+                        if (isCurrent) {
+                            "Це завершує локальне підключення. Видалення запису пристрою із сервера виконується за можливості."
+                        } else {
+                            "Видалити '${device.name}' з мережі синхронізації? Якщо він лишиться підключеним, може з'явитися знову; спочатку відключіть його від сервера."
+                        }
+                    )
                     .setPositiveButton("Видалити") { _, _ ->
-                        scope.launch {
-                            val res = SyncNetwork.removeDevice(device.deviceId)
-                            if (res.first) {
-                                showToast("Видалено ${device.name}")
-                                if (isCurrent) {
-                                    sm.creds = null
-                                    updateStatusCard(rootView, ctx)
-                                    updateSyncInfo(rootView, ctx)
+                        if (isCurrent) {
+                            val disconnectIntent = beginSyncDeviceLocalFirstDisconnect(
+                                coordinator = deviceAdminCoordinator,
+                                currentCredentials = { sm.creds },
+                                snapshot = creds,
+                                clearLocalCredentials = {
+                                    clearLocalConnection(rootView, ctx, inflater)
+                                },
+                            ) ?: return@setPositiveButton
+                            scope.launch {
+                                val outcome = finishSyncDeviceLocalFirstDisconnect(
+                                    coordinator = deviceAdminCoordinator,
+                                    currentCredentials = { sm.creds },
+                                    intent = disconnectIntent,
+                                    removeServerRecord = { captured ->
+                                        removeDeviceBestEffort {
+                                            SyncNetwork.removeDevice(device.deviceId, captured)
+                                        }
+                                    },
+                                    onCurrentAccount = { removal ->
+                                        showToast(deviceDisconnectStatusMessage(removal.first))
+                                    },
+                                )
+                                if (outcome == SyncDeviceDisconnectOutcome.COMPLETED) {
+                                    refreshDisconnectedDevicesList(rootView, inflater)
                                 }
-                                refreshDevicesList(rootView, inflater)
-                            } else {
-                                showToast("Помилка: ${res.second}")
+                            }
+                        } else {
+                            val rowActionIntent = deviceAdminCoordinator.currentIntent()
+                            scope.launch {
+                                var shouldRefresh = false
+                                val applied = runSyncDeviceAccountAction(
+                                    coordinator = deviceAdminCoordinator,
+                                    currentCredentials = { sm.creds },
+                                    snapshot = creds,
+                                    queuedIntent = rowActionIntent,
+                                    action = { currentCreds ->
+                                        SyncNetwork.removeDevice(device.deviceId, currentCreds)
+                                    },
+                                    onCurrentAccount = { removeResult ->
+                                        if (removeResult.first) {
+                                            showToast("Видалено ${device.name}")
+                                            shouldRefresh = true
+                                        } else {
+                                            showToast("Помилка: ${removeResult.second}")
+                                        }
+                                    },
+                                )
+                                if (applied && shouldRefresh) {
+                                    refreshDevicesList(
+                                        rootView,
+                                        inflater,
+                                        queuedIntent = rowActionIntent,
+                                    )
+                                }
                             }
                         }
                     }
@@ -454,12 +714,16 @@ class SyncSettings(private val plugin: CloudSyncPlugin) {
         }
     }
 
-    private fun emptyDevicesHint(inflater: LayoutInflater): View {
+    private fun emptyDevicesHint(
+        inflater: LayoutInflater,
+        message: String = "Немає інших пристроїв",
+        isError: Boolean = false,
+    ): View {
         val tv = TextView(inflater.context)
-        tv.text = "Немає інших пристроїв"
+        tv.text = message
         tv.textSize = 13f
         tv.setPadding(16, 24, 16, 24)
-        tv.setTextColor(0x99999999.toInt())
+        tv.setTextColor(if (isError) 0xFFFF6B6B.toInt() else 0x99999999.toInt())
         return tv
     }
 }

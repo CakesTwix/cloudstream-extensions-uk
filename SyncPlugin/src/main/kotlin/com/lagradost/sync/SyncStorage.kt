@@ -13,6 +13,14 @@ object SyncStorage {
             setKey("CLOUDSYNC_CREDS", value)
         }
 
+    internal val deviceIdentityLock = Any()
+
+    var installDeviceIdFallback: String?
+        get() = getKey("CLOUDSYNC_INSTALL_DEVICE_ID")
+        set(value) {
+            setKey("CLOUDSYNC_INSTALL_DEVICE_ID", value)
+        }
+
     var syncV2Migrated: Boolean
         get() = getKey("CLOUDSYNC_V2_MIGRATED") ?: false
         set(value) {
@@ -26,46 +34,108 @@ object SyncStorage {
             setKey("CLOUDSYNC_DEBUG_LOGS", value)
         }
 
-    fun getCategoryTimestamp(category: SyncCategory): Long {
-        val key = "CLOUDSYNC_TS_${category.key}"
-        val stored: Long = getKey(key) ?: 0L
-        val normalized = SyncTime.toEpochSeconds(stored)
-        if (stored != normalized) {
-            // Міграція з v1: нуль примусить одне повне отримання даних і
-            // відновить непарні ключі закладок, залишені старим злиттям.
-            setKey(key, 0L)
-            setCategoryHash(category, "")
-            return 0L
-        }
-        return normalized
-    }
+    private val baselineStore = ScopedSyncBaselineStore(
+        read = { key -> getKey<String>(key) },
+        write = { key, value -> setKey(key, value) },
+    )
 
-    fun setCategoryTimestamp(category: SyncCategory, ts: Long) {
-        setKey("CLOUDSYNC_TS_${category.key}", SyncTime.toEpochSeconds(ts))
-    }
+    internal fun getCategoryBaseline(
+        credentials: SyncCredentialsSnapshot,
+        category: SyncCategory,
+    ): SyncCategoryBaseline = baselineStore.get(credentials, category)
 
-    fun getCategoryHash(category: SyncCategory): String =
-        getKey("CLOUDSYNC_HASH_${category.key}") ?: ""
+    internal fun setCategoryBaseline(
+        credentials: SyncCredentialsSnapshot,
+        category: SyncCategory,
+        baseline: SyncCategoryBaseline,
+    ) = baselineStore.set(credentials, category, baseline)
 
-    fun setCategoryHash(category: SyncCategory, hash: String) {
-        setKey("CLOUDSYNC_HASH_${category.key}", hash)
-    }
+    // Kept for the existing settings display; sync cycles always pass an immutable account snapshot.
+    fun getCategoryTimestamp(category: SyncCategory): Long =
+        creds?.immutableSnapshot()?.let { getCategoryBaseline(it, category).timestamp } ?: 0L
 
-    fun getCategorySyncedKeys(category: SyncCategory): Set<String> =
-        getKey<Array<String>>("CLOUDSYNC_SYNCED_KEYS_${category.key}")?.toSet() ?: emptySet()
-
-    fun setCategorySyncedKeys(category: SyncCategory, keys: Set<String>) {
-        setKey("CLOUDSYNC_SYNCED_KEYS_${category.key}", keys.toTypedArray())
-    }
+    internal fun getCategoryTimestamp(
+        credentials: SyncCredentialsSnapshot,
+        category: SyncCategory,
+    ): Long = getCategoryBaseline(credentials, category).timestamp
 
     fun deleteAllData() {
         setKey("CLOUDSYNC_CREDS", null)
         setKey("CLOUDSYNC_V2_MIGRATED", null)
         setKey("CLOUDSYNC_DEBUG_LOGS", null)
+        baselineStore.clearAll(SyncCategory.entries)
+        // Discard old unscoped state; it is never used as deletion authority.
         SyncCategory.entries.forEach { cat ->
             setKey("CLOUDSYNC_TS_${cat.key}", null)
             setKey("CLOUDSYNC_HASH_${cat.key}", null)
             setKey("CLOUDSYNC_SYNCED_KEYS_${cat.key}", null)
         }
+    }
+}
+
+internal class ScopedSyncBaselineStore(
+    private val read: (String) -> String?,
+    private val write: (String, String?) -> Unit,
+) {
+    private val gson = com.google.gson.Gson()
+
+    fun get(credentials: SyncCredentialsSnapshot, category: SyncCategory): SyncCategoryBaseline =
+        read(stateKey(credentials, category))?.let { raw ->
+            runCatching { gson.fromJson(raw, SyncCategoryBaseline::class.java) }.getOrNull()
+        }?.let { stored ->
+            stored.copy(
+                timestamp = SyncTime.toEpochSeconds(stored.timestamp),
+                hash = stored.hash.orEmpty(),
+                knownKeys = stored.knownKeys.orEmpty(),
+                valueHashes = stored.valueHashes.orEmpty(),
+            )
+        } ?: SyncCategoryBaseline()
+
+    fun set(
+        credentials: SyncCredentialsSnapshot,
+        category: SyncCategory,
+        baseline: SyncCategoryBaseline,
+    ) {
+        val accountId = accountId(credentials)
+        write(stateKey(accountId, category), gson.toJson(baseline))
+        val accountIds = readAccounts()
+        val retained = (accountIds.filterNot { it == accountId } + accountId).takeLast(MAX_TRACKED_ACCOUNTS)
+        val evicted = accountIds + accountId - retained.toSet()
+        for (oldAccount in evicted) {
+            for (category in SyncCategory.entries) write(stateKey(oldAccount, category), null)
+        }
+        write(ACCOUNTS_KEY, gson.toJson(retained))
+    }
+
+    fun clearAll(categories: Iterable<SyncCategory>) {
+        for (accountId in readAccounts()) {
+            for (category in categories) write(stateKey(accountId, category), null)
+        }
+        write(ACCOUNTS_KEY, null)
+    }
+
+    private fun readAccounts(): List<String> = read(ACCOUNTS_KEY)?.let { raw ->
+        runCatching {
+            gson.fromJson(raw, Array<String>::class.java)?.filter { it.matches(ACCOUNT_ID_REGEX) }
+        }.getOrNull()
+    }.orEmpty()
+
+    internal fun stateKey(credentials: SyncCredentialsSnapshot, category: SyncCategory): String =
+        stateKey(accountId(credentials), category)
+
+    private fun stateKey(accountId: String, category: SyncCategory): String =
+        "CLOUDSYNC_BASELINE_V2_${accountId}_${category.key}"
+
+    private fun accountId(credentials: SyncCredentialsSnapshot): String {
+        val identity = "${credentials.baseUrl}\u0000${credentials.token}"
+        return java.security.MessageDigest.getInstance("SHA-256")
+            .digest(identity.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    private companion object {
+        const val ACCOUNTS_KEY = "CLOUDSYNC_BASELINE_ACCOUNTS_V2"
+        const val MAX_TRACKED_ACCOUNTS = 8
+        val ACCOUNT_ID_REGEX = Regex("[0-9a-f]{64}")
     }
 }

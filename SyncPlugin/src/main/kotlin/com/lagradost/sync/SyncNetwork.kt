@@ -2,14 +2,13 @@ package com.lagradost.sync
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.os.Build
 import android.provider.Settings
-import android.util.Base64
+import java.util.Base64
 import com.google.gson.Gson
 import com.google.gson.JsonObject
-import com.google.gson.reflect.TypeToken
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.app
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -21,41 +20,78 @@ import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
+internal data class SyncHttpResponse(
+    val code: Int,
+    val text: String,
+    val headers: Map<String, String> = emptyMap(),
+)
+
+internal interface SyncHttpTransport {
+    suspend fun get(url: String, headers: Map<String, String>): SyncHttpResponse
+    suspend fun put(url: String, json: Map<String, String>, headers: Map<String, String>): SyncHttpResponse
+}
+
 object SyncNetwork {
     private const val TAG = "CloudSync"
     private const val COMPRESSED_PREFIX = "gz:"
 
-    private fun headers(): Map<String, String> {
-        val result = mutableMapOf("Authorization" to "Bearer ${SyncStorage.creds?.token ?: ""}")
-        // Heartbeat: сервер оновлює last_active пристрою (тротлінг на боці
-        // сервера), щоб «Був у мережі» у списку пристроїв був актуальним.
-        SyncStorage.creds?.deviceId?.takeIf { it.isNotEmpty() }?.let {
-            result["X-Device-Id"] = it
+    private val appTransport = object : SyncHttpTransport {
+        override suspend fun get(url: String, headers: Map<String, String>): SyncHttpResponse {
+            val response = app.get(url, headers = headers)
+            return SyncHttpResponse(
+                response.code, response.text,
+                response.headers.toMultimap().mapValues { (_, values) -> values.joinToString(",") },
+            )
         }
-        return result
+
+        override suspend fun put(
+            url: String,
+            json: Map<String, String>,
+            headers: Map<String, String>,
+        ): SyncHttpResponse {
+            val response = app.put(url, json = json, headers = headers)
+            return SyncHttpResponse(response.code, response.text)
+        }
     }
+
+    private fun headers(credentials: SyncCredentialsSnapshot): Map<String, String> = buildMap {
+        put("Authorization", "Bearer ${credentials.token}")
+        credentials.deviceId?.takeIf(String::isNotBlank)?.let { put("X-Device-Id", it) }
+    }
+
+    private fun SyncHttpResponse.header(name: String): String? =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 
     fun compressData(data: String): String {
         val bos = ByteArrayOutputStream()
         GZIPOutputStream(bos).use { gz -> gz.write(data.toByteArray(Charsets.UTF_8)) }
-        return COMPRESSED_PREFIX + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+        return COMPRESSED_PREFIX + Base64.getEncoder().encodeToString(bos.toByteArray())
     }
 
     fun decompressData(data: String): String {
         if (!data.startsWith(COMPRESSED_PREFIX)) return data
-        val compressed = Base64.decode(data.removePrefix(COMPRESSED_PREFIX), Base64.NO_WRAP)
+        val compressed = Base64.getDecoder().decode(data.removePrefix(COMPRESSED_PREFIX))
         return GZIPInputStream(ByteArrayInputStream(compressed))
             .bufferedReader(Charsets.UTF_8).readText()
     }
 
     @SuppressLint("HardwareIds")
-    fun getDeviceId(packageName: String, context: Context): String {
-        val androidId =
-            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
-        if (!androidId.isNullOrEmpty()) return md5(packageName + androidId)
-        val deviceInfo = "${Build.BRAND}_${Build.MODEL}_${Build.DEVICE}"
-        return md5(packageName + UUID.nameUUIDFromBytes(deviceInfo.toByteArray()).toString())
-    }
+    fun getDeviceId(packageName: String, context: Context): String =
+        synchronized(SyncStorage.deviceIdentityLock) {
+            val androidId = try {
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            } catch (_: SecurityException) {
+                null
+            }
+            resolveDeviceIdentityWithStore(
+                existingDeviceId = SyncStorage.creds?.deviceId,
+                packageName = packageName,
+                androidId = androidId,
+                readPersistedFallback = { SyncStorage.installDeviceIdFallback },
+                persistInstallFallback = { SyncStorage.installDeviceIdFallback = it },
+                newInstallFallback = { UUID.randomUUID().toString() },
+            )
+        }
 
     fun md5(input: String): String =
         MessageDigest.getInstance("MD5").digest(input.toByteArray())
@@ -65,24 +101,40 @@ object SyncNetwork {
     // Manifest
     // ------------------------------------------------------------------- //
 
-    // FIXME: null зараз означає і відсутні облікові дані, і HTTP-помилку,
-    // і збій мережі/десеріалізації. Повернути типізований результат, щоб
-    // викликач не сприйняв недоступну хмару як порожню.
-    suspend fun fetchManifest(): SyncManifest? {
-        val creds = SyncStorage.creds ?: return null
-        if (!creds.isLoggedIn()) return null
+    // Typed failures prevent an unavailable manifest from looking like an empty cloud.
+    internal suspend fun fetchManifest(
+        credentials: SyncCredentialsSnapshot,
+        transport: SyncHttpTransport = appTransport,
+        currentCredentials: () -> SyncCredentialsSnapshot? = {
+            SyncStorage.creds?.immutableSnapshot()
+        },
+    ): SyncCallResult<SyncManifestObservation> {
+        val response = try {
+            executeIfCredentialsCurrent(credentials, currentCredentials) {
+                transport.get("${credentials.baseUrl}v1/sync/manifest", headers(credentials))
+            } ?: return SyncCallResult.Aborted
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            SyncLog.e("fetchManifest failed")
+            return SyncCallResult.Failure(retryable = true)
+        }
+        if (response.code != 200) {
+            SyncLog.e("GET manifest -> HTTP ${response.code}")
+            return SyncCallResult.Failure(SyncRequestPolicy.shouldRetryHttpStatus(response.code))
+        }
         return try {
-            val res = app.get("${creds.baseUrl}v1/sync/manifest", headers = headers())
-            if (res.code == 200) {
-                SyncLog.d("GET manifest -> 200 (${res.text.length} bytes)")
-                Gson().fromJson(res.text, SyncManifest::class.java)
-            } else {
-                Log.e(TAG, "GET manifest -> HTTP ${res.code}")
-                null
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "fetchManifest failed: ${e.message}")
-            null
+            SyncLog.d("GET manifest -> 200 (${response.text.length} bytes)")
+            val manifest = Gson().fromJson(response.text, SyncManifest::class.java)
+                ?: return SyncCallResult.Failure(retryable = true)
+            val supportsCas = response.header(SyncConditionalWritePolicy.CAPABILITY_HEADER) ==
+                SyncConditionalWritePolicy.CAPABILITY_HASH_V1
+            SyncCallResult.Success(SyncManifestObservation(manifest, supportsCas))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            SyncLog.e("manifest parsing failed")
+            SyncCallResult.Failure(retryable = true)
         }
     }
 
@@ -90,131 +142,187 @@ object SyncNetwork {
     // Categories
     // ------------------------------------------------------------------- //
 
-    // FIXME: Розрізняти «категорії немає» та «категорію не вдалося отримати»;
-    // це важливо перед будь-яким видаленням локальних динамічних ключів.
-    suspend fun fetchCategory(category: SyncCategory): SyncCategoryPayload? {
-        val creds = SyncStorage.creds ?: return null
-        if (!creds.isLoggedIn()) return null
+    // The manifest decides whether a category is absent; failures here stay failures.
+    internal suspend fun fetchCategory(
+        category: SyncCategory,
+        credentials: SyncCredentialsSnapshot,
+        transport: SyncHttpTransport = appTransport,
+        currentCredentials: () -> SyncCredentialsSnapshot? = {
+            SyncStorage.creds?.immutableSnapshot()
+        },
+    ): SyncCallResult<SyncCategoryPayload> {
+        val response = try {
+            executeIfCredentialsCurrent(credentials, currentCredentials) {
+                transport.get(
+                    "${credentials.baseUrl}v1/sync/categories/${category.key}",
+                    headers(credentials),
+                )
+            } ?: return SyncCallResult.Aborted
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            SyncLog.e("fetchCategory(${category.key}) failed")
+            return SyncCallResult.Failure(retryable = true)
+        }
+        if (response.code != 200) {
+            SyncLog.d("GET ${category.key} -> HTTP ${response.code}")
+            return SyncCallResult.Failure(SyncRequestPolicy.shouldRetryHttpStatus(response.code))
+        }
         return try {
-            val res =
-                app.get("${creds.baseUrl}v1/sync/categories/${category.key}", headers = headers())
-            if (res.code == 200) {
-                SyncLog.d("GET ${category.key} -> 200 (${res.text.length} bytes)")
-                val payload = Gson().fromJson(res.text, SyncCategoryPayload::class.java)
-                payload.copy(data = decompressData(payload.data))
-            } else {
-                SyncLog.d("GET ${category.key} -> HTTP ${res.code}")
-                null
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "fetchCategory(${category.key}) failed: ${e.message}")
-            null
+            SyncLog.d("GET ${category.key} -> 200 (${response.text.length} bytes)")
+            val payload = Gson().fromJson(response.text, SyncCategoryPayload::class.java)
+                ?: return SyncCallResult.Failure(retryable = true)
+            SyncCallResult.Success(payload.copy(data = decompressData(payload.data)))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            SyncLog.e("category parsing failed for ${category.key}")
+            SyncCallResult.Failure(retryable = true)
         }
     }
 
     /**
      * Push categories in parallel. The server auto-updates the manifest.
      * @param categoryData map of category to Pair(rawJsonData, hash)
-     * @return map успішно відправлених категорій -> серверна часова мітка (сек).
+     * @return per-category acknowledgements, retryable failures and permanent failures.
      * Час саме з відповіді сервера: годинник пристрою може розходитися,
      * а локальні ts порівнюються з ts manifest під час polling.
      */
-    suspend fun pushCategories(categoryData: Map<SyncCategory, Pair<String, String>>): Map<SyncCategory, Long> {
-        val creds = SyncStorage.creds ?: return emptyMap()
-        if (!creds.isLoggedIn()) return emptyMap()
-        val successful =
-            java.util.Collections.synchronizedMap(mutableMapOf<SyncCategory, Long>())
+    internal suspend fun pushCategories(
+        categoryData: Map<SyncCategory, Pair<String, String>>,
+        credentials: SyncCredentialsSnapshot,
+        observation: SyncManifestObservation,
+        transport: SyncHttpTransport = appTransport,
+        currentCredentials: () -> SyncCredentialsSnapshot? = {
+            SyncStorage.creds?.immutableSnapshot()
+        },
+    ): SyncPushResult {
+        if (currentCredentials() != credentials) {
+            return SyncPushResult(emptyMap(), emptySet(), emptySet(), aborted = true)
+        }
+        val allowedCategoryData = categoryData.filterKeys(credentials::isBackupEnabled)
+        val successful = java.util.Collections.synchronizedMap(mutableMapOf<SyncCategory, Long>())
+        val retryableFailures = java.util.Collections.synchronizedSet(mutableSetOf<SyncCategory>())
+        val permanentFailures = java.util.Collections.synchronizedSet(
+            (categoryData.keys - allowedCategoryData.keys).toMutableSet()
+        )
+        val aborted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         coroutineScope {
-            categoryData.map { (category, dataPair) ->
+            allowedCategoryData.map { (category, dataPair) ->
                 async(Dispatchers.IO) {
                     try {
                         val body = mapOf(
                             "data" to compressData(dataPair.first),
-                            "device" to (creds.deviceName ?: "Unknown"),
+                            "device" to (credentials.deviceName ?: "Unknown"),
                             "hash" to dataPair.second,
                         )
-                        val res = app.put(
-                            "${creds.baseUrl}v1/sync/categories/${category.key}",
-                            json = body,
-                            headers = headers(),
-                        )
-                        if (res.code in 200..299) {
-                            val serverTs = runCatching {
-                                Gson().fromJson(res.text, JsonObject::class.java)
-                                    ?.get("ts")?.takeIf { it.isJsonPrimitive }?.asLong
-                                    ?: 0L
-                            }.getOrDefault(0L)
-                            successful[category] = serverTs
-                            SyncLog.d(
-                                "PUT ${category.key} -> HTTP ${res.code}, " +
-                                    "raw=${dataPair.first.length} chars, server ts=$serverTs"
+                        val response = executeIfCredentialsCurrent(credentials, currentCredentials) {
+                            transport.put(
+                                "${credentials.baseUrl}v1/sync/categories/${category.key}",
+                                body,
+                                SyncConditionalWritePolicy.categoryPutHeaders(
+                                    headers(credentials), observation, category,
+                                ),
                             )
-                        } else {
-                            Log.e(TAG, "pushCategories: ${category.key} HTTP ${res.code}")
                         }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "pushCategories: ${category.key} error: ${e.message}")
+                        if (response == null) {
+                            aborted.set(true)
+                        } else if (response.code in 200..299) {
+                            val serverTs = SyncResponsePolicy.categoryPutTimestamp(response.text)
+                            if (serverTs == null) {
+                                SyncLog.e("pushCategories: ${category.key} response missing valid root timestamp")
+                                permanentFailures.add(category)
+                            } else {
+                                successful[category] = serverTs
+                                SyncLog.d(
+                                    "PUT ${category.key} -> HTTP ${response.code}, " +
+                                        "raw=${dataPair.first.length} chars, server ts=$serverTs"
+                                )
+                            }
+                        } else {
+                            SyncLog.e("pushCategories: ${category.key} HTTP ${response.code}")
+                            val failures = if (SyncRequestPolicy.shouldRetryHttpStatus(response.code)) {
+                                retryableFailures
+                            } else {
+                                permanentFailures
+                            }
+                            failures.add(category)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        SyncLog.e("pushCategories: ${category.key} request failed")
+                        retryableFailures.add(category)
                     }
                 }
             }.awaitAll()
         }
-        return successful
+        return SyncPushResult(successful, retryableFailures, permanentFailures, aborted.get())
     }
 
     // ------------------------------------------------------------------- //
     // Devices
     // ------------------------------------------------------------------- //
 
-    suspend fun registerDevice(): Boolean {
-        val creds = SyncStorage.creds ?: return false
-        if (!creds.isLoggedIn()) return false
+    suspend fun registerDevice(credentials: SyncCreds? = SyncStorage.creds?.copy()): Boolean {
+        val creds = credentials?.copy() ?: return false
+        val request = buildSyncDeviceHttpRequest(creds, creds.deviceId.orEmpty()) ?: return false
         return try {
             val body = mapOf("name" to (creds.deviceName ?: "Unknown"))
-            val res = app.put(
-                "${creds.baseUrl}v1/sync/devices/${creds.deviceId}",
-                json = body,
-                headers = headers(),
-            )
-            SyncLog.d("PUT devices/${creds.deviceId} -> HTTP ${res.code}")
+            val res = app.put(request.url, json = body, headers = request.headers)
+            SyncLog.d("PUT current device -> HTTP ${res.code}")
             res.code in 200..299
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Log.e(TAG, "registerDevice failed: ${e.message}")
+            Log.e(TAG, "registerDevice failed")
             false
         }
     }
 
-    suspend fun fetchDevices(): List<CloudSyncDevice>? {
-        val creds = SyncStorage.creds ?: return null
-        if (!creds.isLoggedIn()) return null
+    suspend fun fetchDevices(credentials: SyncCreds? = SyncStorage.creds?.copy()): List<CloudSyncDevice>? {
+        val creds = credentials?.copy() ?: return null
+        val request = buildSyncDeviceHttpRequest(creds, "") ?: return null
         return try {
-            val res = app.get("${creds.baseUrl}v1/sync/devices", headers = headers())
+            val res = app.get(request.url, headers = request.headers)
             if (res.code == 200) {
-                Gson().fromJson<Map<String, CloudSyncDevice>>(res.text, object : TypeToken<Map<String, CloudSyncDevice>>() {}.type).values.toList()
+                parseSyncDeviceList(res.text)
             } else {
                 SyncLog.d("GET devices -> HTTP ${res.code}")
                 null
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }
     }
 
-    suspend fun removeDevice(deviceId: String): Pair<Boolean, String?> {
-        val creds = SyncStorage.creds ?: return false to "Credentials not found"
-        if (!creds.isLoggedIn()) return false to "Not logged in"
+    suspend fun removeDevice(
+        deviceId: String,
+        credentials: SyncCreds? = SyncStorage.creds?.copy(),
+    ): Pair<Boolean, String?> {
+        val creds = credentials?.copy() ?: return false to "Credentials not found"
+        if (deviceId.isBlank()) return false to "Invalid device ID"
+        val request = buildSyncDeviceHttpRequest(creds, deviceId) ?: return false to "Invalid credentials"
         return try {
-            val res =
-                app.delete("${creds.baseUrl}v1/sync/devices/$deviceId", headers = headers())
+            val res = app.delete(request.url, headers = request.headers)
             if (res.code in 200..299) true to "Device removed" else false to "HTTP ${res.code}"
-        } catch (e: Exception) {
-            false to e.message
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false to "Network request failed"
         }
     }
 
-    suspend fun deregisterThisDevice(): Pair<Boolean, String?> {
-        val creds = SyncStorage.creds ?: return false to "Credentials not found"
+    suspend fun deregisterThisDevice(
+        credentials: SyncCreds? = SyncStorage.creds?.copy(),
+    ): Pair<Boolean, String?> {
+        val creds = credentials?.copy() ?: return false to "Credentials not found"
         if (!creds.isLoggedIn()) return false to "Not logged in"
-        return creds.deviceId?.let { removeDevice(it) } ?: (false to "No device id")
+        val deviceId = creds.deviceId?.takeIf(String::isNotBlank)
+            ?: return false to "No device id"
+        return removeDevice(deviceId, creds)
     }
 }
