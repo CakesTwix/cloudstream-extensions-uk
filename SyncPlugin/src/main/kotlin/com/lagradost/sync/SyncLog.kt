@@ -14,11 +14,28 @@ import com.lagradost.api.Log
 object SyncLog {
     private const val TAG = "CloudSync"
 
+    private fun isDebugEnabled(): Boolean = try {
+        SyncStorage.debugLogs
+    } catch (_: Throwable) {
+        false
+    }
+
     fun d(message: String) {
-        if (SyncStorage.debugLogs) Log.d(TAG, message)
+        if (isDebugEnabled()) Log.d(TAG, message)
+    }
+
+    fun d(message: () -> String) {
+        if (isDebugEnabled()) Log.d(TAG, message())
+    }
+
+    fun e(message: String) {
+        try {
+            Log.e(TAG, message)
+        } catch (_: Throwable) {
+        }
     }
 
     fun i(message: String) {
-        if (SyncStorage.debugLogs) Log.i(TAG, message)
+        if (isDebugEnabled()) Log.i(TAG, message)
     }
 }

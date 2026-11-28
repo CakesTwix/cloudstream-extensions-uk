@@ -3,7 +3,6 @@ package com.lagradost.sync
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.appcompat.app.AppCompatActivity
-import com.google.gson.Gson
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.CommonActivity.showToast
@@ -13,6 +12,8 @@ import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.ui.home.HomeViewModel.Companion.getResumeWatching
 import com.lagradost.cloudstream3.utils.DataStore.getDefaultSharedPrefs
 import com.lagradost.cloudstream3.utils.DataStore.getSharedPrefs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -28,6 +29,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.time.Duration.Companion.milliseconds
+import java.util.concurrent.atomic.AtomicInteger
 
 @CloudstreamPlugin
 class CloudSyncPlugin : Plugin() {
@@ -41,20 +43,18 @@ class CloudSyncPlugin : Plugin() {
 
     private var pluginScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val dirtyCategories = mutableSetOf<SyncCategory>()
-    private val dirtyCategoriesLock = Any()
-
-    @Volatile
-    private var isRestoring = false
-    @Volatile
-    private var restoringUntil = 0L
+    private val dirtyTracker = SyncDirtyTracker()
+    private val pushJobLock = Any()
+    private val retryGate = SyncAutomaticRetryGate()
+    private val lifecycleCheckGate = SyncLifecycleCheckGate()
+    private val workerGate = SyncWorkerGate()
+    private val restoreWriteTracker = SyncRestoreWriteTracker()
+    private val bookmarkRestoreEventDepth = AtomicInteger()
+    private var pushWorkerGeneration = 0L
     @Volatile
     private var reloadPending = false
-    private val RESTORE_GUARD_MS = 5_000L
 
-    // pullMutex відсікає повторний pull, а syncMutex не дає polling,
-    // lifecycle та відкладеному push одночасно змінювати локальний стан.
-    private val pullMutex = Mutex()
+    // One mutex prevents polling, lifecycle and queued work from mutating local state together.
     private val syncMutex = Mutex()
 
     private var dataPrefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
@@ -72,194 +72,100 @@ class CloudSyncPlugin : Plugin() {
     // --- Category dirty tracking ---
 
     private fun markDirty(category: SyncCategory) {
-        synchronized(dirtyCategoriesLock) { dirtyCategories.add(category) }
-        SyncLog.d(
-            "markDirty(${category.key}), pending=${synchronized(dirtyCategoriesLock) { dirtyCategories.map { it.key } }}"
-        )
+        dirtyTracker.mark(category)
+        SyncLog.d { "markDirty(${category.key}), pending=${dirtyTracker.snapshot().map { it.key }}" }
         scheduleDebouncedPush()
     }
 
-    private fun consumeDirtyCategories(): Set<SyncCategory> {
-        synchronized(dirtyCategoriesLock) {
-            val copy = dirtyCategories.toSet()
-            dirtyCategories.clear()
-            return copy
+    private fun hasEligibleDirtyCategories(creds: SyncCredentialsSnapshot): Boolean =
+        dirtyTracker.hasEligibleBackupWork(creds)
+
+    // --- Debounced and bounded retry worker ---
+
+    private fun scheduleDebouncedPush(initialDelayMs: Long = PUSH_DEBOUNCE_MS) {
+        val context = CloudStreamApp.context ?: activity ?: return
+        val credentials = SyncStorage.creds?.immutableSnapshot() ?: return
+        if (!retryGate.shouldScheduleAutomatic(hasEligibleDirtyCategories(credentials)) ||
+            !workerGate.request()
+        ) return
+        startPushWorker(context, initialDelayMs)
+    }
+
+    private fun startPushWorker(context: Context, initialDelayMs: Long) {
+        synchronized(pushJobLock) {
+            val generation = pushWorkerGeneration
+            val job = pluginScope.launch(start = CoroutineStart.LAZY) {
+                val initialWait = maxOf(
+                    initialDelayMs,
+                    retryGate.remainingMs(System.currentTimeMillis()),
+                )
+                delay(initialWait.milliseconds)
+                while (isActive) {
+                    val retryWait = retryGate.remainingMs(System.currentTimeMillis())
+                    if (retryWait > 0L) delay(retryWait.milliseconds)
+                    val current = SyncStorage.creds?.immutableSnapshot() ?: break
+                    if (!hasEligibleDirtyCategories(current)) break
+                    val result = mergeAndSyncAllCategories(context, SyncCycleOrigin.AUTOMATIC)
+                    when {
+                        result.aborted || result.skippedByRetryGate || result.permanentFailure -> break
+                        result.retryableFailure -> {
+                            val wait = retryGate.remainingMs(System.currentTimeMillis())
+                            if (wait > 0L) delay(wait.milliseconds)
+                        }
+                        !hasEligibleDirtyCategories(current) -> break
+                        else -> delay(PUSH_DEBOUNCE_MS.milliseconds)
+                    }
+                }
+            }
+            pushJob = job
+            job.invokeOnCompletion {
+                var restart = false
+                synchronized(pushJobLock) {
+                    if (generation == pushWorkerGeneration) {
+                        if (pushJob === job) pushJob = null
+                        val current = SyncStorage.creds?.immutableSnapshot()
+                        val hasWork = current != null && hasEligibleDirtyCategories(current)
+                        restart = workerGate.complete(
+                            hasPendingWork = hasWork,
+                            allowRestart = retryGate.shouldScheduleAutomatic(hasWork),
+                        )
+                    }
+                }
+                if (restart) {
+                    val nextContext = CloudStreamApp.context ?: activity
+                    if (nextContext != null) startPushWorker(nextContext, 0L)
+                    else workerGate.reset()
+                }
+            }
+            job.start()
         }
     }
 
-    private fun hasDirtyCategories(): Boolean =
-        synchronized(dirtyCategoriesLock) { dirtyCategories.isNotEmpty() }
-
-    // --- Debounced push ---
-
-    private fun scheduleDebouncedPush() {
-        val ctx = CloudStreamApp.context ?: activity ?: run {
-            SyncLog.d("debounced push: skipped, no context yet")
-            return
-        }
-        val creds = SyncStorage.creds ?: run {
-            SyncLog.d("debounced push: skipped, no credentials")
-            return
-        }
-        if (!creds.isLoggedIn() || !creds.backupDevice) {
-            SyncLog.d(
-                "debounced push: skipped (loggedIn=${creds.isLoggedIn()}, backup=${creds.backupDevice})"
-            )
-            return
-        }
-
-        pushJob?.cancel()
-        pushJob = pluginScope.launch {
-            delay(PUSH_DEBOUNCE_MS.milliseconds)
-            mergeAndSyncAllCategories(ctx)
-        }
+    fun onSyncSettingsChanged(context: Context) {
+        retryGate.reset()
+        startPolling(context)
+        scheduleDebouncedPush(0L)
     }
+
 
     // --- Polling (replaces SSE) ---
 
-    /**
-     * Дешева перевірка «чи є локальні дані, які ще не відправлені»:
-     * живий hash категорії не дорівнює збереженому (той оновлюється лише
-     * після успішного push/restore). Ловить зміни, чий dirty-стан було
-     * втрачено — збій мережі, смерть процесу до debounce, старий білд.
-     */
-    private suspend fun hasUnpushedLocalChanges(creds: SyncCreds): Boolean {
-        val ctx = CloudStreamApp.context ?: activity ?: return false
-        val resumeWatching = try { getResumeWatching() } catch (e: Exception) { null }
-        for (category in SyncCategory.entries) {
-            if (!creds.isBackupEnabled(category)) continue
-            val backup = try {
-                SyncBackup.getBackupForCategory(ctx, category, resumeWatching)
-            } catch (e: Exception) {
-                Log.e(TAG, "unpushed check ${category.key}: ${e.message}")
-                continue
-            } ?: continue
-            val liveHash = SyncBackup.computeHash(backup.toJsonSorted())
-            val storedHash = SyncStorage.getCategoryHash(category)
-            if (liveHash != storedHash) {
-                SyncLog.d(
-                    "poll: unpushed local changes in ${category.key} " +
-                        "(live=${liveHash.take(8)}, stored=${storedHash.take(8)})"
-                )
-                return true
-            }
-        }
-        return false
-    }
-
     private fun startPolling(context: Context) {
         pollJob?.cancel()
+        if (!SyncPollPolicy.shouldStart(SyncStorage.creds)) return
         pollJob = pluginScope.launch {
             while (isActive) {
                 delay(POLL_INTERVAL_MS)
                 try {
-                    val creds = SyncStorage.creds
-                    if (creds != null && creds.isLoggedIn() && creds.restoreDevice) {
-                        syncMutex.withLock {
-                            val unpushed = hasUnpushedLocalChanges(creds)
-                            if (SyncPollPolicy.shouldMerge(hasDirtyCategories(), unpushed)) {
-                                SyncLog.d(
-                                    "poll: merge (dirty=${hasDirtyCategories()}, unpushed=$unpushed)"
-                                )
-                                mergeAndSyncAllCategoriesLocked(context)
-                            } else {
-                                SyncLog.d("poll: pull check")
-                                pullChangedCategories(context)
-                            }
-                        }
-                    } else {
-                        SyncLog.d(
-                            "poll: skipped (loggedIn=${creds?.isLoggedIn()}, restore=${creds?.restoreDevice})"
-                        )
+                    if (SyncPollPolicy.shouldStart(SyncStorage.creds)) {
+                        mergeAndSyncAllCategories(context, SyncCycleOrigin.AUTOMATIC)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Log.e(TAG, "poll error: ${e.message}")
+                    Log.e(TAG, "poll cycle failed")
                 }
-                // TODO: Додати backoff і jitter після мережевих помилок, щоб
-                // багато пристроїв не опитували недоступний сервер одночасно.
             }
-        }
-    }
-
-    // --- Pull ---
-
-    private suspend fun pullChangedCategories(context: Context, force: Boolean = false): Boolean {
-        val appContext = context.applicationContext
-        val creds = SyncStorage.creds ?: return false
-        if (!creds.isLoggedIn() || !creds.restoreDevice) {
-            SyncLog.d("pull: skipped (loggedIn=${creds.isLoggedIn()}, restore=${creds.restoreDevice})")
-            return false
-        }
-        if (!pullMutex.tryLock()) {
-            SyncLog.d("pull: skipped, another pull is already running")
-            return false
-        }
-
-        try {
-            val manifest = SyncNetwork.fetchManifest() ?: run {
-                Log.d(TAG, "pullChangedCategories: manifest fetch failed")
-                return false
-            }
-            SyncLog.d(
-                "pull: manifest " + SyncCategory.entries.joinToString(" ") { cat ->
-                    val m = manifest.getMeta(cat)
-                    "${cat.key}=" + (m?.let { "ts=${it.ts} hash=${it.hash.take(8)}" } ?: "null")
-                }
-            )
-            val categoriesToFetch = mutableListOf<Pair<SyncCategory, SyncCategoryMeta>>()
-            for (category in SyncCategory.entries) {
-                if (!creds.isRestoreEnabled(category)) continue
-                val cloudMeta = manifest.getMeta(category) ?: continue
-                val localTs = SyncStorage.getCategoryTimestamp(category)
-                val localHash = SyncStorage.getCategoryHash(category)
-                val timeNewer = SyncTime.shouldFetch(cloudMeta.ts, localTs, force)
-                // Другий сигнал незалежно від годинників пристрою/сервера:
-                // хмара не та, яку ми востаннє отримували чи відправляли.
-                // Страховка від розбігу годинника, що ламає порівняння ts.
-                val hashDiffers = !force && cloudMeta.hash.isNotEmpty() && cloudMeta.hash != localHash
-                if (!timeNewer && !hashDiffers) {
-                    SyncLog.d(
-                        "pull ${category.key}: up-to-date (cloudTs=${cloudMeta.ts}, localTs=$localTs, hashMatch=${cloudMeta.hash == localHash})"
-                    )
-                    continue
-                }
-                SyncLog.d(
-                    "pull ${category.key}: will fetch (cloudTs=${cloudMeta.ts}, localTs=$localTs, timeNewer=$timeNewer, hashDiffers=$hashDiffers)"
-                )
-                categoriesToFetch.add(category to cloudMeta)
-            }
-            SyncLog.d("pullChangedCategories: will fetch ${categoriesToFetch.size} categories: ${categoriesToFetch.map { it.first.key }}")
-            if (categoriesToFetch.isEmpty()) return false
-
-            var restoredAny = false
-            isRestoring = true
-            try {
-                for ((category, cloudMeta) in categoriesToFetch) {
-                    try {
-                        val payload = SyncNetwork.fetchCategory(category)
-                        if (payload == null) {
-                            SyncLog.d("pull ${category.key}: fetch failed, skipping")
-                            continue
-                        }
-                        if (payload.data.isBlank()) continue
-                        val backupFile = Gson().fromJson(payload.data, BackupFile::class.java)
-                        restoreAndReload(appContext, category, backupFile)
-                        SyncStorage.setCategoryTimestamp(category, cloudMeta.ts.toLong())
-                        SyncStorage.setCategoryHash(category, cloudMeta.hash)
-                        restoredAny = true
-                        SyncLog.d("Restored ${category.key} from ${cloudMeta.device} (ts=${cloudMeta.ts})")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error restoring ${category.key}: ${e.message}")
-                    }
-                }
-            } finally {
-                restoringUntil = System.currentTimeMillis() + RESTORE_GUARD_MS
-                withContext(Dispatchers.Main) { isRestoring = false }
-            }
-            if (restoredAny) reload()
-            return restoredAny
-        } finally {
-            pullMutex.unlock()
         }
     }
 
@@ -278,8 +184,10 @@ class CloudSyncPlugin : Plugin() {
                 reloadPending = false
                 MainActivity.bookmarksUpdatedEvent.invoke(true)
                 MainActivity.reloadLibraryEvent.invoke(true)
-            } catch (e: Throwable) {
-                Log.e(TAG, "reload events failed: ${e.message}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                Log.e(TAG, "reload events failed")
             }
         }
     }
@@ -288,326 +196,497 @@ class CloudSyncPlugin : Plugin() {
         context: Context,
         category: SyncCategory,
         backupFile: BackupFile,
-    ) {
+        expectedLocal: BackupFile,
+        credentials: SyncCredentialsSnapshot,
+        knownKeys: Set<String>,
+    ): SyncRestoreOutcome? {
+        val dataPrefs = context.getSharedPrefs()
+        val settingsPrefs = context.getDefaultSharedPrefs()
+        val restorePreferences = object : SyncRestorePreferences {
+            override fun all(settings: Boolean): Map<String, *> =
+                (if (settings) settingsPrefs else dataPrefs).all
+
+            override fun apply(settings: Boolean, writes: List<SyncRestoreWrite>) {
+                val editor = SyncBackup.editor(context, settings)
+                for (write in writes) {
+                    if (write.value == null) editor.editor.remove(write.key)
+                    else editor.setKeyRaw(write.key, write.value)
+                }
+                editor.apply()
+            }
+        }
+        val outcome = SyncBackup.restoreCategory(
+            category = category,
+            backupFile = backupFile,
+            expectedLocal = expectedLocal,
+            credentials = credentials,
+            knownKeys = knownKeys,
+            dispatcher = Dispatchers.Main.immediate,
+            preferences = restorePreferences,
+            isAllowed = {
+                credentials.matches(SyncStorage.creds) && credentials.isRestoreEnabled(category)
+            },
+            onWrite = restoreWriteTracker::record,
+        ) ?: return null
         when (category) {
             SyncCategory.EXTENSIONS -> {
-                SyncBackup.restoreCategory(context, category, backupFile)
+                if (!credentials.matches(SyncStorage.creds)) return null
                 withContext(Dispatchers.Main) {
-                    try { MainActivity.afterPluginsLoadedEvent.invoke(true) } catch (_: Throwable) {}
+                    try {
+                        MainActivity.afterPluginsLoadedEvent.invoke(true)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                    }
                 }
             }
             SyncCategory.BOOKMARKS -> {
-                SyncBackup.restoreCategory(context, category, backupFile)
+                if (!credentials.matches(SyncStorage.creds)) return null
                 withContext(Dispatchers.Main) {
-                    try { MainActivity.bookmarksUpdatedEvent(true) } catch (_: Throwable) {}
+                    try {
+                        bookmarkRestoreEventDepth.incrementAndGet()
+                        try {
+                            MainActivity.bookmarksUpdatedEvent(true)
+                        } finally {
+                            bookmarkRestoreEventDepth.decrementAndGet()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                    }
                 }
             }
             SyncCategory.SETTINGS -> {
-                SyncBackup.restoreCategory(context, category, backupFile)
+                if (!credentials.matches(SyncStorage.creds)) return null
                 withContext(Dispatchers.Main) {
-                    try { showToast("Налаштування синхронізовано. Перезапустіть застосунок.") } catch (_: Throwable) {}
+                    try {
+                        showToast("Налаштування синхронізовано. Перезапустіть застосунок.")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                    }
                 }
             }
-            else -> SyncBackup.restoreCategory(context, category, backupFile)
+            else -> Unit
         }
+        return outcome
     }
 
     // --- Push all categories ---
 
     suspend fun pushAllCategories(context: Context) {
-        val creds = SyncStorage.creds ?: return
-        if (!creds.isLoggedIn()) return
-        val resumeWatching = try { getResumeWatching() } catch (e: Exception) { Log.e(TAG, "getResumeWatching failed: ${e.message}"); null }
-        val categoryData = mutableMapOf<SyncCategory, Pair<String, String>>()
-        for (category in SyncCategory.entries) {
-            if (!creds.isBackupEnabled(category)) continue
-            try {
-                val backup = SyncBackup.getBackupForCategory(context, category, resumeWatching)
-                if (backup != null) {
-                    val data = backup.toJsonSorted()
-                    val hash = SyncBackup.computeHash(data)
-                    categoryData[category] = data to hash
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "prepare ${category.key}: ${e.message}")
-            }
-        }
-        SyncLog.d("pushAllCategories: collected ${categoryData.size} categories: ${categoryData.keys.map { it.key }}")
-        if (categoryData.isNotEmpty()) {
-            val pushed = SyncNetwork.pushCategories(categoryData)
-            SyncLog.d("Pushed ${pushed.size}/${categoryData.size} categories: ${pushed.keys.map { it.key }}")
-            updateLocalState(pushed, categoryData, SyncTime.nowEpochSeconds())
-        }
+        mergeAndSyncAllCategories(context, SyncCycleOrigin.MANUAL)
     }
 
     private fun updateLocalState(
+        credentials: SyncCredentialsSnapshot,
         pushed: Map<SyncCategory, Long>,
         categoryData: Map<SyncCategory, Pair<String, String>>,
-        fallbackNow: Long,
-    ) {
+        acknowledgedLocalBackups: Map<SyncCategory, BackupFile>,
+        previousBaselines: Map<SyncCategory, SyncCategoryBaseline>,
+        excludedKeysByCategory: Map<SyncCategory, Set<String>>,
+    ): Boolean {
         for ((category, serverTs) in pushed) {
-            val hash = categoryData[category]?.second ?: ""
-            // Часова мітка з відповіді сервера: локальні ts порівнюються з ts
-            // manifest під час polling, тому обидва мають бути на «одному
-            // годиннику». Годинник пристрою — лише fallback.
-            val ts = if (serverTs > 0L) serverTs else fallbackNow
-            SyncStorage.setCategoryTimestamp(category, ts)
-            SyncStorage.setCategoryHash(category, hash)
-            SyncLog.d("local state ${category.key}: ts=$ts, hash=${hash.take(8)}")
-            try {
-                val data = categoryData[category]?.first ?: ""
-                val backupFile = Gson().fromJson(data, BackupFile::class.java)
-                SyncStorage.setCategorySyncedKeys(category, SyncBackup.getBackupFileKeys(backupFile))
-            } catch (_: Exception) {
-            }
+            if (!credentials.matches(SyncStorage.creds)) return false
+            val (json, hash) = categoryData[category] ?: continue
+            val local = acknowledgedLocalBackups[category] ?: continue
+            val uploaded = SyncBackup.parseBackupFile(json).getOrNull() ?: continue
+            if (serverTs <= 0L) continue
+            SyncStorage.setCategoryBaseline(
+                credentials,
+                category,
+                SyncBaselinePolicy.acknowledgedCommon(
+                    previousBaselines[category] ?: SyncCategoryBaseline(), serverTs, hash, local, uploaded,
+                    excludedKeys = excludedKeysByCategory[category].orEmpty(),
+                ),
+            )
+            SyncLog.d("local state ${category.key}: ts=$serverTs, hash=${hash.take(8)}")
         }
+        return credentials.matches(SyncStorage.creds)
     }
 
     // --- Merge + sync (push & pull together) ---
 
-    suspend fun mergeAndSyncAllCategories(context: Context) {
-        syncMutex.withLock {
-            mergeAndSyncAllCategoriesLocked(context)
+    internal suspend fun mergeAndSyncAllCategories(
+        context: Context,
+        origin: SyncCycleOrigin = SyncCycleOrigin.MANUAL,
+    ): SyncCycleResult {
+        val credentials = SyncStorage.creds?.immutableSnapshot() ?: return SyncCycleResult()
+        if (SyncCategory.entries.none {
+                credentials.isBackupEnabled(it) || credentials.isRestoreEnabled(it)
+            }
+        ) return SyncCycleResult()
+
+        val result = syncMutex.withLock {
+            retryGate.run(origin) {
+                val hasPendingPush = hasEligibleDirtyCategories(credentials)
+                if (origin == SyncCycleOrigin.LIFECYCLE &&
+                    !lifecycleCheckGate.shouldRun(credentials, System.currentTimeMillis(), hasPendingPush)
+                ) {
+                    SyncCycleResult(skippedByLifecycleGate = true)
+                } else if (!credentials.matches(SyncStorage.creds)) {
+                    SyncCycleResult(aborted = true)
+                } else {
+                    val cycleResult = mergeAndSyncAllCategoriesLocked(context, credentials)
+                    if (origin != SyncCycleOrigin.MANUAL &&
+                        !cycleResult.aborted && !cycleResult.retryableFailure && !cycleResult.permanentFailure &&
+                        !cycleResult.skippedByRetryGate
+                    ) {
+                        lifecycleCheckGate.markCompleted(credentials, System.currentTimeMillis())
+                    }
+                    cycleResult
+                }
+            } ?: SyncCycleResult(skippedByRetryGate = true)
         }
+        if (result.retryableFailure) {
+            scheduleDebouncedPush(retryGate.remainingMs(System.currentTimeMillis()))
+        }
+        return result
     }
 
-    private suspend fun mergeAndSyncAllCategoriesLocked(context: Context) {
+    private suspend fun mergeAndSyncAllCategoriesLocked(
+        context: Context,
+        credentials: SyncCredentialsSnapshot,
+    ): SyncCycleResult {
         val appContext = context.applicationContext
-        val creds = SyncStorage.creds ?: run {
-            SyncLog.d("merge: skipped, no credentials")
-            return
-        }
-        if (!creds.isLoggedIn()) {
-            SyncLog.d("merge: skipped, not logged in")
-            return
-        }
-
-        val currentDirtyCategories = consumeDirtyCategories()
-        SyncLog.d(
-            "merge: start (backup=${creds.backupDevice}, restore=${creds.restoreDevice}), " +
-                "dirty=${currentDirtyCategories.map { it.key }}"
-        )
-
-        val manifest = SyncNetwork.fetchManifest()
-        if (manifest == null) {
-            // Мережева помилка не означає порожню хмару. Зберігаємо локальні
-            // зміни й повторимо спробу після наступної lifecycle/prefs події.
-            synchronized(dirtyCategoriesLock) {
-                dirtyCategories.addAll(currentDirtyCategories)
-            }
-            Log.e(TAG, "merge aborted: manifest unavailable")
-            return
-        }
-        SyncLog.d(
-            "merge: manifest " + SyncCategory.entries.joinToString(" ") { cat ->
-                val m = manifest.getMeta(cat)
-                "${cat.key}=" + (m?.let { "ts=${it.ts} hash=${it.hash.take(8)}" } ?: "null")
-            }
-        )
-        val resumeWatching = try { getResumeWatching() } catch (e: Exception) { Log.e(TAG, "getResumeWatching failed: ${e.message}"); null }
         val enabledCategories = SyncCategory.entries.filter {
-            creds.isBackupEnabled(it) || creds.isRestoreEnabled(it)
+            credentials.isBackupEnabled(it) || credentials.isRestoreEnabled(it)
         }
+        if (enabledCategories.isEmpty()) return SyncCycleResult()
 
-        // Знімок ЖИВИХ локальних даних і їх хешів. Збережений hash змінюється
-        // лише після успішного push/restore, тому збіг «збережений == хмарний»
-        // НЕ означає, що локальні дані ті самі: зміни, зроблені до збою
-        // мережі, перезапуску процесу чи старим білдом, лишалися непоміченими
-        // назавжди. Порівняння з живим хешем робить sync самоліковним.
-        val liveLocalSnapshots = coroutineScope {
-            enabledCategories.map { category ->
-                async(Dispatchers.IO) {
-                    try {
-                        val backup = SyncBackup.getBackupForCategory(appContext, category, resumeWatching)
-                        val hash = backup?.let { SyncBackup.computeHash(it.toJsonSorted()) } ?: ""
-                        category to (backup to hash)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "snapshot ${category.key}: ${e.message}")
-                        category to (null to "")
-                    }
-                }
-            }.awaitAll().toMap()
-        }
-
-        val failedFetchCategories =
-            java.util.Collections.synchronizedSet(mutableSetOf<SyncCategory>())
-        val cloudPayloads = coroutineScope {
-            enabledCategories.map { category ->
-                async(Dispatchers.IO) {
-                    try {
-                        val cloudMeta = manifest.getMeta(category)
-                        val storedHash = SyncStorage.getCategoryHash(category)
-                        val liveHash = liveLocalSnapshots[category]?.second ?: ""
-                        val inSync = cloudMeta != null && cloudMeta.hash.isNotEmpty() &&
-                            cloudMeta.hash == storedHash && cloudMeta.hash == liveHash
-                        // УВАГА: для «брудної» категорії збіг хешів ще не означає,
-                        // що робити нічого — локальні зміни ще не відправлені,
-                        // тому cloud payload потрібен для merge. Пропуск тут
-                        // втрачав dirty-стан, і зміни ніколи не потрапляли на сервер.
-                        if (inSync && !currentDirtyCategories.contains(category)) {
-                            SyncLog.d("merge fetch ${category.key}: skipped, cloud hash matches local stored+live (${cloudMeta?.hash?.take(8)})")
-                            category to null
-                        } else {
-                            if (cloudMeta != null && cloudMeta.hash != liveHash) {
-                                SyncLog.d("merge fetch ${category.key}: local data differs from cloud (live=${liveHash.take(8)}, cloud=${cloudMeta.hash.take(8)})")
-                            }
-                            val payload =
-                                if (cloudMeta == null) null else SyncNetwork.fetchCategory(category)
-                            if (cloudMeta != null && payload == null) {
-                                failedFetchCategories.add(category)
-                            }
-                            category to payload
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "fetch ${category.key}: ${e.message}")
-                        failedFetchCategories.add(category)
-                        category to null
-                    }
-                }
-            }.awaitAll().toMap()
-        }
-
-        val categoriesToPush = mutableMapOf<SyncCategory, Pair<String, String>>()
+        val consumedDirty = dirtyTracker.consume()
+        val completed = mutableSetOf<SyncCategory>()
+        val noPushComplete = mutableSetOf<SyncCategory>()
+        var retryableFailure = false
+        var permanentFailure = false
         var restoredAny = false
-
-        for (category in enabledCategories) {
-            val isBackup = creds.isBackupEnabled(category)
-            val isRestore = creds.isRestoreEnabled(category)
-            if (!isBackup && !isRestore) continue
-            val localTs = SyncStorage.getCategoryTimestamp(category)
-            val storedHash = SyncStorage.getCategoryHash(category)
-            val (localBackup, liveHash) = liveLocalSnapshots[category] ?: (null to "")
-            val isLocallyDirty = currentDirtyCategories.contains(category)
-            val cloudMeta = manifest.getMeta(category)
-            val cloudPayload = cloudPayloads[category]
-            SyncLog.d(
-                "merge ${category.key}: localTs=$localTs storedHash=${storedHash.take(8)} " +
-                    "liveHash=${liveHash.take(8)} cloudTs=${cloudMeta?.ts} cloudHash=${cloudMeta?.hash?.take(8)} " +
-                    "dirty=$isLocallyDirty backup=$isBackup restore=$isRestore hasPayload=${cloudPayload != null}"
-            )
-            if (failedFetchCategories.contains(category)) {
-                if (isLocallyDirty) {
-                    synchronized(dirtyCategoriesLock) { dirtyCategories.add(category) }
+        var cycleAborted = false
+        try {
+            val observation = when (val response = SyncNetwork.fetchManifest(credentials)) {
+                is SyncCallResult.Success -> response.value
+                is SyncCallResult.Failure -> {
+                    enabledCategories.filter(credentials::isBackupEnabled).forEach(dirtyTracker::mark)
+                    Log.e(TAG, "merge aborted: manifest unavailable")
+                    return SyncCycleResult(
+                        retryableFailure = response.retryable,
+                        permanentFailure = !response.retryable,
+                    )
                 }
-                Log.e(TAG, "merge skipped ${category.key}: cloud payload unavailable")
-                continue
+                SyncCallResult.Aborted -> {
+                    cycleAborted = true
+                    return SyncCycleResult(aborted = true)
+                }
             }
-            try {
-                if (cloudPayload == null && cloudMeta != null &&
-                    cloudMeta.hash == storedHash && cloudMeta.hash == liveHash && !isLocallyDirty
-                ) {
-                    SyncLog.d("merge ${category.key}: in sync, nothing to do")
+            val manifest = observation.manifest
+            if (!credentials.matches(SyncStorage.creds)) {
+                cycleAborted = true
+                return SyncCycleResult(aborted = true)
+            }
+
+            val resumeWatching = try {
+                getResumeWatching()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+
+            val baselinesByCategory = enabledCategories.associateWith {
+                SyncStorage.getCategoryBaseline(credentials, it)
+            }
+            val knownLocalKeysByCategory = baselinesByCategory.mapValues { (_, baseline) -> baseline.knownKeys }
+            val initialLocalSnapshots = coroutineScope {
+                enabledCategories.map { category ->
+                    async(Dispatchers.IO) {
+                        val snapshot = SyncSnapshotPolicy.capture {
+                            SyncBackup.getBackupForCategory(
+                                appContext,
+                                category,
+                                resumeWatching,
+                                knownLocalKeysByCategory[category].orEmpty(),
+                            )
+                        }
+                        if (snapshot.isFailure) Log.e(TAG, "snapshot unavailable for ${category.key}")
+                        category to snapshot.getOrNull()
+                    }
+                }.awaitAll().toMap()
+            }
+            if (!credentials.matches(SyncStorage.creds)) {
+                cycleAborted = true
+                return SyncCycleResult(aborted = true)
+            }
+
+            data class CloudSnapshot(
+                val backup: BackupFile? = null,
+                val hash: String? = null,
+                val failed: Boolean = false,
+                val retryableFailure: Boolean = false,
+                val aborted: Boolean = false,
+            )
+
+            val cloudSnapshots = coroutineScope {
+                enabledCategories.map { category ->
+                    async(Dispatchers.IO) {
+                        val local = initialLocalSnapshots[category]
+                        val meta = manifest.getMeta(category)
+                        if (local == null) {
+                            return@async category to CloudSnapshot(failed = true, retryableFailure = true)
+                        }
+                        if (meta == null) {
+                            val empty = SyncBackup.emptyBackupFile()
+                            return@async category to CloudSnapshot(
+                                backup = empty,
+                                hash = SyncBackup.computeHash(empty.toJsonSorted()),
+                            )
+                        }
+
+                        val baseline = baselinesByCategory[category] ?: SyncCategoryBaseline()
+                        val inSync = meta.hash.isNotEmpty() && meta.hash == baseline.hash &&
+                            meta.hash == local.hash && category !in consumedDirty
+                        if (inSync) return@async category to CloudSnapshot(backup = local.backup, hash = meta.hash)
+
+                        try {
+                            val payload = when (val response = SyncNetwork.fetchCategory(category, credentials)) {
+                                is SyncCallResult.Success -> response.value
+                                is SyncCallResult.Failure -> return@async category to CloudSnapshot(
+                                    failed = true,
+                                    retryableFailure = response.retryable,
+                                )
+                                SyncCallResult.Aborted -> return@async category to CloudSnapshot(aborted = true)
+                            }
+                            val parsed = SyncCloudIntegrity.parse(payload.data, payload.hash, meta.hash)
+                            if (parsed.isFailure) {
+                                Log.e(TAG, "cloud payload rejected for ${category.key}")
+                                return@async category to CloudSnapshot(failed = true, retryableFailure = true)
+                            }
+                            val observedHash = SyncBackup.computeHash(payload.data)
+                            category to CloudSnapshot(parsed.getOrThrow(), observedHash)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            Log.e(TAG, "cloud fetch failed for ${category.key}")
+                            category to CloudSnapshot(failed = true, retryableFailure = true)
+                        }
+                    }
+                }.awaitAll().toMap()
+            }
+            if (cloudSnapshots.values.any { it.aborted } || !credentials.matches(SyncStorage.creds)) {
+                cycleAborted = true
+                return SyncCycleResult(aborted = true)
+            }
+
+            // Re-read preferences after network waits; never restore or upload an old snapshot.
+            val latestResumeWatching = try {
+                getResumeWatching()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            val localSnapshots = coroutineScope {
+                enabledCategories.map { category ->
+                    async(Dispatchers.IO) {
+                        val snapshot = SyncSnapshotPolicy.capture {
+                            SyncBackup.getBackupForCategory(
+                                appContext,
+                                category,
+                                latestResumeWatching,
+                                knownLocalKeysByCategory[category].orEmpty(),
+                            )
+                        }
+                        if (snapshot.isFailure) Log.e(TAG, "latest snapshot unavailable for ${category.key}")
+                        category to snapshot.getOrNull()
+                    }
+                }.awaitAll().toMap()
+            }
+            if (!credentials.matches(SyncStorage.creds)) {
+                cycleAborted = true
+                return SyncCycleResult(aborted = true)
+            }
+
+            val categoriesToPush = mutableMapOf<SyncCategory, Pair<String, String>>()
+            val acknowledgedLocalBackups = mutableMapOf<SyncCategory, BackupFile>()
+            val pendingObservedBaselines = mutableMapOf<SyncCategory, SyncCategoryBaseline>()
+            val restoreSkippedKeys = mutableMapOf<SyncCategory, Set<String>>()
+
+            for (category in enabledCategories) {
+                val local = localSnapshots[category]
+                val cloud = cloudSnapshots[category]
+                val meta = manifest.getMeta(category)
+                if (local == null || cloud == null || cloud.failed) {
+                    retryableFailure = retryableFailure || cloud?.retryableFailure != false
+                    permanentFailure = permanentFailure || cloud?.let { it.failed && !it.retryableFailure } == true
+                    if (credentials.isBackupEnabled(category)) dirtyTracker.mark(category)
                     continue
                 }
-                val cloudBackup = if (cloudPayload != null) {
-                    val parsed = SyncBackup.parseBackupFile(cloudPayload.data)
-                    if (parsed.isFailure) {
-                        if (isLocallyDirty) {
-                            synchronized(dirtyCategoriesLock) { dirtyCategories.add(category) }
-                        }
-                        Log.e(TAG, "merge skipped ${category.key}: invalid cloud payload")
-                        continue
-                    }
-                    parsed.getOrThrow()
-                } else null
-                val isLocalEmpty = localBackup == null || SyncBackup.run { localBackup.datastore.isEmpty() && localBackup.settings.isEmpty() }
-                val isCloudEmpty = cloudBackup == null || SyncBackup.run { cloudBackup.datastore.isEmpty() && cloudBackup.settings.isEmpty() }
-                SyncLog.d("merge ${category.key}: localEmpty=$isLocalEmpty cloudEmpty=$isCloudEmpty")
-
-                if (isLocalEmpty) {
-                    if (!isCloudEmpty && isRestore) {
-                        val cloudHash = cloudMeta?.hash ?: ""
-                        if (cloudHash != SyncStorage.getCategoryHash(category)) {
-                            SyncLog.d("merge ${category.key}: local empty -> restore from cloud")
-                            isRestoring = true
-                            try {
-                                restoreAndReload(appContext, category, cloudBackup)
-                                restoredAny = true
-                            } finally {
-                                restoringUntil = System.currentTimeMillis() + RESTORE_GUARD_MS
-                                withContext(Dispatchers.Main) { isRestoring = false }
-                            }
-                            if (cloudMeta != null) {
-                                SyncStorage.setCategoryTimestamp(category, cloudMeta.ts.toLong())
-                                SyncStorage.setCategoryHash(category, cloudMeta.hash)
-                            }
-                        }
-                    }
-                } else if (isCloudEmpty) {
-                    if (isBackup) {
-                        val data = localBackup.toJsonSorted()
-                        val hash = SyncBackup.computeHash(data)
-                        if (hash != (cloudMeta?.hash ?: "")) {
-                            SyncLog.d("merge ${category.key}: cloud empty -> push local (hash=${hash.take(8)})")
-                            categoriesToPush[category] = data to hash
-                        }
-                    }
-                } else {
-                    val cloudPayloadTs =
-                        SyncTime.toEpochSeconds((cloudPayload?.ts ?: 0.0).toLong())
-                    val mergedBackup = SyncBackup.mergeBackupFiles(localBackup, cloudBackup, localTs, cloudPayloadTs, isLocallyDirty)
-                    if (mergedBackup != null) {
-                        val data = mergedBackup.toJsonSorted()
-                        val hash = SyncBackup.computeHash(data)
-                        val liveLocalHash = SyncBackup.computeHash(localBackup.toJsonSorted())
-                        val cloudHash = cloudMeta?.hash ?: ""
-                        SyncLog.d(
-                            "merge ${category.key}: merged (hash=${hash.take(8)}, local=${liveLocalHash.take(8)}, cloud=${cloudHash.take(8)}) " +
-                                "-> restore=${hash != liveLocalHash && isRestore}, push=${hash != cloudHash && isBackup}"
-                        )
-
-                        if (hash != liveLocalHash && isRestore) {
-                            isRestoring = true
-                            try {
-                                restoreAndReload(appContext, category, mergedBackup)
-                                restoredAny = true
-                            } finally {
-                                restoringUntil = System.currentTimeMillis() + RESTORE_GUARD_MS
-                                withContext(Dispatchers.Main) { isRestoring = false }
-                            }
-                            SyncStorage.setCategoryHash(category, hash)
-                            cloudMeta?.let {
-                                SyncStorage.setCategoryTimestamp(category, it.ts.toLong())
-                            }
-                            SyncStorage.setCategorySyncedKeys(category, SyncBackup.getBackupFileKeys(mergedBackup))
-                        }
-                        if (hash != cloudHash && isBackup) {
-                            categoriesToPush[category] = data to hash
-                        } else if (cloudHash.isNotEmpty() && SyncStorage.getCategoryHash(category) != cloudHash) {
-                            SyncStorage.setCategoryHash(category, cloudHash)
-                            cloudMeta?.let { SyncStorage.setCategoryTimestamp(category, it.ts.toLong()) }
-                        }
-                    } else {
-                        SyncLog.d("merge ${category.key}: merge produced no result")
-                    }
+                if (!credentials.matches(SyncStorage.creds)) {
+                    cycleAborted = true
+                    return SyncCycleResult(aborted = true)
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "merge ${category.key}: ${e.message}")
-            }
-        }
 
-        if (categoriesToPush.isNotEmpty()) {
-            SyncLog.d("merge: pushing ${categoriesToPush.keys.map { it.key }}")
-            val pushed = SyncNetwork.pushCategories(categoriesToPush)
-            SyncLog.d("Batch pushed ${pushed.size}/${categoriesToPush.size}: ${pushed.keys.map { it.key }}, server ts=$pushed")
-            updateLocalState(pushed, categoriesToPush, SyncTime.nowEpochSeconds())
-            val failed = categoriesToPush.keys - pushed.keys
-            if (failed.isNotEmpty()) {
-                Log.e(TAG, "push failed for ${failed.map { it.key }}, will retry")
-                synchronized(dirtyCategoriesLock) { dirtyCategories.addAll(failed) }
-                scheduleDebouncedPush()
+                try {
+                    val baseline = baselinesByCategory[category] ?: SyncCategoryBaseline()
+                    val knownLocalKeys = baseline.knownKeys
+                    val localChanged = category in consumedDirty || local.hash != baseline.hash
+                    val cloudHash = cloud.hash ?: meta?.hash.orEmpty()
+                    val merged = SyncBackup.mergeBackupFiles(
+                        category = category,
+                        local = local.backup,
+                        cloud = cloud.backup,
+                        baseline = baseline,
+                        cloudHash = cloudHash,
+                    )
+                    val isLocalSnapshot = merged == local.backup
+                    val mergedJson = if (isLocalSnapshot) local.json else merged.toJsonSorted()
+                    val mergedHash = if (isLocalSnapshot) local.hash else SyncBackup.computeHash(mergedJson)
+                    val mergedKeys = SyncBackup.getBackupFileKeys(merged)
+                    val plan = SyncCategoryPlanner.plan(
+                        creds = credentials,
+                        category = category,
+                        localHash = local.hash,
+                        mergedHash = mergedHash,
+                        cloudHash = cloudHash,
+                        cloudExists = meta != null,
+                        mergedKeys = mergedKeys,
+                        knownLocalKeys = knownLocalKeys,
+                        localChanged = localChanged,
+                    )
+
+                    var didRestore = false
+                    if (plan.restore) {
+                        if (!credentials.matches(SyncStorage.creds)) {
+                            cycleAborted = true
+                            return SyncCycleResult(aborted = true)
+                        }
+                        var restoreRan = false
+                        SyncCycleActions.restoreIfNeeded(plan, merged) { restoreBackup ->
+                            if (!credentials.matches(SyncStorage.creds)) {
+                                cycleAborted = true
+                            } else {
+                                val outcome = restoreAndReload(
+                                    appContext, category, restoreBackup, local.backup,
+                                    credentials, knownLocalKeys,
+                                )
+                                if (outcome == null || !credentials.matches(SyncStorage.creds)) {
+                                    cycleAborted = true
+                                } else {
+                                    if (outcome.skippedKeys.isNotEmpty()) {
+                                        restoreSkippedKeys[category] = outcome.skippedKeys
+                                        dirtyTracker.mark(category)
+                                    }
+                                    restoreRan = true
+                                    restoredAny = true
+                                }
+                            }
+                        }
+                        if (cycleAborted) return SyncCycleResult(aborted = true)
+                        didRestore = restoreRan
+                        if (!didRestore) {
+                            cycleAborted = true
+                            return SyncCycleResult(aborted = true)
+                        }
+                    }
+
+                    val queued = SyncCycleActions.queuePushIfNeeded(
+                        plan, category, mergedJson, mergedHash, categoriesToPush,
+                    )
+                    if (meta != null && cloudHash.isNotEmpty()) {
+                        val baselineTarget = if (didRestore) merged else local.backup
+                        pendingObservedBaselines[category] = SyncBaselinePolicy.acknowledgedCommon(
+                            baseline,
+                            meta.ts.toLong(),
+                            cloudHash,
+                            baselineTarget,
+                            cloud.backup ?: SyncBackup.emptyBackupFile(),
+                            excludedKeys = restoreSkippedKeys[category].orEmpty(),
+                        )
+                    }
+                    if (queued) {
+                        acknowledgedLocalBackups[category] = if (didRestore) merged else local.backup
+                    } else {
+                        noPushComplete.add(category)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    retryableFailure = true
+                    if (credentials.isBackupEnabled(category)) dirtyTracker.mark(category)
+                    Log.e(TAG, "merge failed for ${category.key}")
+                }
             }
-        } else {
-            SyncLog.d("merge: nothing to push")
+
+            for ((category, baseline) in pendingObservedBaselines) {
+                if (!credentials.matches(SyncStorage.creds)) {
+                    cycleAborted = true
+                    return SyncCycleResult(aborted = true)
+                }
+                SyncStorage.setCategoryBaseline(credentials, category, baseline)
+            }
+            if (categoriesToPush.isNotEmpty()) {
+                if (!credentials.matches(SyncStorage.creds)) {
+                    cycleAborted = true
+                    return SyncCycleResult(aborted = true)
+                }
+                val pushResult = try {
+                    SyncNetwork.pushCategories(categoriesToPush, credentials, observation)
+                } catch (e: CancellationException) {
+                    categoriesToPush.keys.filter(credentials::isBackupEnabled).forEach(dirtyTracker::mark)
+                    throw e
+                }
+                if (pushResult.aborted || !credentials.matches(SyncStorage.creds)) {
+                    cycleAborted = true
+                    return SyncCycleResult(aborted = true)
+                }
+                val pushed = pushResult.successful
+                if (!updateLocalState(
+                        credentials, pushed, categoriesToPush, acknowledgedLocalBackups, baselinesByCategory,
+                        restoreSkippedKeys,
+                    )
+                ) {
+                    cycleAborted = true
+                    return SyncCycleResult(aborted = true)
+                }
+                completed.addAll(pushed.keys)
+                val failed = categoriesToPush.keys - pushed.keys
+                if (failed.isNotEmpty()) {
+                    retryableFailure = retryableFailure || pushResult.retryableFailures.isNotEmpty()
+                    permanentFailure = permanentFailure || pushResult.permanentFailures.isNotEmpty()
+                    SyncCycleActions.retainFailedPushes(
+                        categoriesToPush.keys, pushResult, credentials, dirtyTracker,
+                    )
+                    Log.e(TAG, "push failed for ${failed.map { it.key }}")
+                }
+            }
+
+            completed.addAll(noPushComplete)
+            if (restoredAny) reload()
+            return SyncCycleResult(
+                restoredAny = restoredAny,
+                retryableFailure = retryableFailure,
+                permanentFailure = permanentFailure,
+            )
+        } finally {
+            dirtyTracker.restoreUncompleted(
+                consumedDirty,
+                if (cycleAborted) emptySet() else completed,
+            )
         }
-        if (restoredAny) reload()
     }
 
     // --- Lifecycle ---
 
     private fun cleanup() {
-        pushJob?.cancel()
+        synchronized(pushJobLock) {
+            pushWorkerGeneration++
+            pushJob?.cancel()
+            pushJob = null
+            workerGate.reset()
+        }
         pollJob?.cancel()
+        retryGate.reset()
+        lifecycleCheckGate.reset()
+        restoreWriteTracker.clear()
+        bookmarkRestoreEventDepth.set(0)
         pluginScope.cancel()
         try {
             dataPrefsListener?.let {
@@ -651,64 +730,23 @@ class CloudSyncPlugin : Plugin() {
             }
         }
 
-        val creds = SyncStorage.creds
+        val creds = SyncStorage.creds?.immutableSnapshot()
         SyncLog.d(
-            "plugin load: loggedIn=${creds?.isLoggedIn()}, backup=${creds?.backupDevice}, " +
-                "restore=${creds?.restoreDevice}, debugLogs=${SyncStorage.debugLogs}, " +
-                "deviceId=${creds?.deviceId}"
+            "plugin load: configured=${creds != null}, backup=${creds?.backupDevice}, " +
+                "restore=${creds?.restoreDevice}, debugLogs=${SyncStorage.debugLogs}"
         )
-        // TODO: Перед стабільним релізом прибрати повні ключі налаштувань із
-        // журналу або залишити їх лише за окремим прапорцем налагодження.
-        val allKeys = context.getSharedPrefs().all.keys + context.getDefaultSharedPrefs().all.keys
-        val classified = allKeys.mapNotNull { key ->
-            val cat = SyncBackup.classifyKey(key)
-            "$key -> ${cat?.key ?: "IGNORED"}"
-        }.groupBy { it.substringAfterLast(" -> ") }
-        classified.forEach { (cat, keys) ->
-            SyncLog.d("PrefKeys[$cat]: ${keys.size} keys")
-            if (cat != "SETTINGS" && cat != "IGNORED") {
-                SyncLog.d("  ${keys.joinToString()}")
-            }
-        }
 
-        if (creds != null && creds.isLoggedIn()) {
-            pluginScope.launch {
-                try {
-                    if (creds.restoreDevice) {
-                        SyncLog.d("startup: pull")
-                        if (syncMutex.withLock { pullChangedCategories(context) }) {
-                            withContext(Dispatchers.Main) { showToast("Синхронізовано з сервера") }
-                        }
-                    }
-                    if (creds.backupDevice) {
-                        val m = SyncNetwork.fetchManifest()
-                        // Початковий push дозволено лише після успішної відповіді:
-                        // мережевий збій (m == null) не означає порожню хмару.
-                        if (m != null && m.extensions == null && m.settings == null &&
-                            m.bookmarks == null && m.resumeWatching == null && m.searchHistory == null
-                        ) {
-                            SyncLog.d("No cloud data — initial push")
-                            pushAllCategories(context)
-                        } else {
-                            SyncLog.d("startup: initial push skipped (cloud has data or unreachable, manifest=${m != null})")
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e(TAG, "startup sync failed: ${e.message}")
-                }
-            }
-        }
-
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
             if (key != null) {
                 if (key == "CLOUDSYNC_CREDS") {
+                    retryGate.reset()
                     startPolling(context)
+                    scheduleDebouncedPush(0L)
                     return@OnSharedPreferenceChangeListener
                 }
-                if (!isRestoring && System.currentTimeMillis() > restoringUntil) {
-                    val category = SyncBackup.classifyKey(key)
-                    if (category != null) markDirty(category)
-                }
+                val category = SyncBackup.classifyKey(key) ?: return@OnSharedPreferenceChangeListener
+                val isSettings = prefs === registeredContext?.getDefaultSharedPrefs()
+                if (!restoreWriteTracker.consume(isSettings, key, prefs.all[key])) markDirty(category)
             }
         }
         dataPrefsListener = listener
@@ -717,15 +755,11 @@ class CloudSyncPlugin : Plugin() {
             context.getSharedPrefs().registerOnSharedPreferenceChangeListener(listener)
             context.getDefaultSharedPrefs().registerOnSharedPreferenceChangeListener(listener)
         } catch (e: Exception) {
-            Log.e(TAG, "prefs listener register failed: ${e.message}")
+            Log.e(TAG, "prefs listener registration failed")
         }
 
-        // Посилання на lambda потрібне, щоб зняти саме цей observer при
-        // hot reload і не накопичувати дублікати синхронізації.
         val observer: (Boolean) -> Unit = {
-            if (!isRestoring && System.currentTimeMillis() > restoringUntil) {
-                markDirty(SyncCategory.BOOKMARKS)
-            }
+            if (bookmarkRestoreEventDepth.get() == 0) markDirty(SyncCategory.BOOKMARKS)
         }
         bookmarkObserver = observer
         try {
@@ -736,25 +770,22 @@ class CloudSyncPlugin : Plugin() {
         val appInstance = context.applicationContext as? android.app.Application
         val callback = object : android.app.Application.ActivityLifecycleCallbacks {
             override fun onActivityResumed(a: android.app.Activity) {
-                if (a is MainActivity) {
-                    this@CloudSyncPlugin.activity = a as? AppCompatActivity
-                    if (reloadPending) reload()
-                    pluginScope.launch {
-                        try {
-                            val c = SyncStorage.creds
-                            if (c != null && c.isLoggedIn()) {
-                                if (c.backupDevice &&
-                                    (hasDirtyCategories() || hasUnpushedLocalChanges(c))
-                                ) {
-                                    SyncLog.d("activity resumed: pending changes -> merge")
-                                    mergeAndSyncAllCategories(a)
-                                } else if (c.restoreDevice) {
-                                    SyncLog.d("activity resumed: pull check")
-                                    syncMutex.withLock { pullChangedCategories(a) }
-                                }
+                if (a !is MainActivity) return
+                this@CloudSyncPlugin.activity = a as? AppCompatActivity
+                if (reloadPending) reload()
+                pluginScope.launch {
+                    try {
+                        val current = SyncStorage.creds?.immutableSnapshot()
+                        if (current != null && SyncCategory.entries.any {
+                                current.isBackupEnabled(it) || current.isRestoreEnabled(it)
                             }
-                        } catch (_: Exception) {
+                        ) {
+                            mergeAndSyncAllCategories(a, SyncCycleOrigin.LIFECYCLE)
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        Log.e(TAG, "resume sync failed")
                     }
                 }
             }
@@ -763,32 +794,28 @@ class CloudSyncPlugin : Plugin() {
             override fun onActivityStarted(a: android.app.Activity) {}
             override fun onActivityPaused(a: android.app.Activity) {}
             override fun onActivityStopped(a: android.app.Activity) {
-                if (a.javaClass.name == "com.lagradost.cloudstream3.MainActivity") {
-                    pluginScope.launch {
-                        try {
-                            val c = SyncStorage.creds
-                            if (c != null && c.isLoggedIn() && c.backupDevice &&
-                                (hasDirtyCategories() || hasUnpushedLocalChanges(c))
-                            ) {
-                                // Останній шанс відправити зміни до смерті процесу:
-                                // dirty-стан не переживе перезапуск застосунку.
-                                SyncLog.d("activity stopped: pending changes -> merge")
-                                mergeAndSyncAllCategories(a.applicationContext)
-                                SyncLog.d("Sync on exit: merged dirty categories")
-                            }
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Sync on exit failed: ${e.message}")
+                if (a.javaClass.name != "com.lagradost.cloudstream3.MainActivity") return
+                pluginScope.launch {
+                    try {
+                        val current = SyncStorage.creds?.immutableSnapshot()
+                        if (current != null && hasEligibleDirtyCategories(current)) {
+                            mergeAndSyncAllCategories(a.applicationContext, SyncCycleOrigin.LIFECYCLE)
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        Log.e(TAG, "exit sync failed")
                     }
                 }
             }
+
             override fun onActivitySaveInstanceState(
                 a: android.app.Activity,
                 o: android.os.Bundle,
             ) {
-                // Saved state належить CloudStream. Плагін не повинен видаляти
-                // fragment state: на TV це може ламати відновлення екрана.
+                // Saved state belongs to CloudStream; do not mutate it during sync.
             }
+
             override fun onActivityDestroyed(a: android.app.Activity) {
                 if (a === this@CloudSyncPlugin.activity) this@CloudSyncPlugin.activity = null
             }
@@ -798,5 +825,22 @@ class CloudSyncPlugin : Plugin() {
         appInstance?.registerActivityLifecycleCallbacks(callback)
 
         startPolling(context)
+        if (creds != null && SyncCategory.entries.any {
+                creds.isBackupEnabled(it) || creds.isRestoreEnabled(it)
+            }
+        ) {
+            pluginScope.launch {
+                try {
+                    val result = mergeAndSyncAllCategories(context, SyncCycleOrigin.LIFECYCLE)
+                    if (result.restoredAny) {
+                        withContext(Dispatchers.Main) { showToast("Синхронізовано з сервера") }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    Log.e(TAG, "startup sync failed")
+                }
+            }
+        }
     }
 }

@@ -10,6 +10,7 @@ import com.lagradost.api.Log
 import com.lagradost.cloudstream3.utils.DataStore.getDefaultSharedPrefs
 import com.lagradost.cloudstream3.utils.DataStore.getSharedPrefs
 import com.lagradost.cloudstream3.utils.DataStoreHelper
+import kotlinx.coroutines.CoroutineDispatcher
 import java.security.MessageDigest
 
 private val syncGson: Gson = GsonBuilder().serializeNulls().create()
@@ -97,11 +98,14 @@ object SyncBackup {
     fun isKeyRestoreEnabled(category: SyncCategory, creds: SyncCreds): Boolean =
         creds.isRestoreEnabled(category)
 
+    internal fun isKeyRestoreEnabled(category: SyncCategory, creds: SyncCredentialsSnapshot): Boolean =
+        creds.isRestoreEnabled(category)
+
     fun computeHash(data: String): String =
         MessageDigest.getInstance("MD5").digest(data.toByteArray())
             .joinToString("") { "%02x".format(it) }
 
-    /** Перевіряє структуру cloud backup до будь-якого merge або restore. */
+    /** Validates typed sections before a missing map can be interpreted as deletion. */
     fun parseBackupFile(raw: String): Result<BackupFile> = runCatching {
         require(raw.isNotBlank()) { "Cloud backup is empty" }
         val root = syncGson.fromJson(raw, JsonObject::class.java)
@@ -110,31 +114,67 @@ object SyncBackup {
                 root.get("datastore")?.isJsonObject == true &&
                 root.get("settings")?.isJsonObject == true
         ) { "Cloud backup has invalid sections" }
+        require(isCompleteVarsSection(root.getAsJsonObject("datastore"))) {
+            "Cloud backup datastore has incomplete typed sections"
+        }
+        require(isCompleteVarsSection(root.getAsJsonObject("settings"))) {
+            "Cloud backup settings has incomplete typed sections"
+        }
         val backup: BackupFile? = syncGson.fromJson(root, BackupFile::class.java)
         requireNotNull(backup) { "Cloud backup is null" }
         backup
     }
+
+    private fun isCompleteVarsSection(section: JsonObject): Boolean {
+        val fields = listOf("_Bool", "_Int", "_String", "_Float", "_Long", "_StringSet")
+        return fields.all { field ->
+            val values = section.get(field)?.takeIf { it.isJsonObject }?.asJsonObject ?: return@all false
+            values.entrySet().all { (key, value) ->
+                if (key.isBlank()) return@all false
+                when (field) {
+                    "_Bool" -> value.isJsonPrimitive && value.asJsonPrimitive.isBoolean
+                    "_String" -> value.isJsonPrimitive && value.asJsonPrimitive.isString
+                    "_Int" -> value.isIntegralNumberWithinIntRange()
+                    "_Long" -> value.isIntegralNumberWithinLongRange()
+                    "_Float" -> value.isJsonPrimitive && value.asJsonPrimitive.isNumber &&
+                        runCatching { value.asFloat.isFinite() }.getOrDefault(false)
+                    "_StringSet" -> value.isJsonArray && value.asJsonArray.all {
+                        it.isJsonPrimitive && it.asJsonPrimitive.isString
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun JsonElement.isIntegralNumberWithinIntRange(): Boolean =
+        isJsonPrimitive && asJsonPrimitive.isNumber && runCatching {
+            java.math.BigDecimal(asString).intValueExact()
+        }.isSuccess
+
+    private fun JsonElement.isIntegralNumberWithinLongRange(): Boolean =
+        isJsonPrimitive && asJsonPrimitive.isNumber && runCatching {
+            java.math.BigDecimal(asString).longValueExact()
+        }.isSuccess
 
     @Suppress("UNCHECKED_CAST")
     fun getBackupForCategory(
         context: Context,
         category: SyncCategory,
         resumeWatching: List<DataStoreHelper.ResumeWatchingResult>? = null,
-    ): BackupFile? {
-        val creds = SyncStorage.creds ?: SyncCreds()
+        knownSyncedKeys: Set<String> = emptySet(),
+    ): BackupFile {
         val allData = context.getSharedPrefs().all.filter { entry ->
             entry.key.isTransferable() && classifyKey(entry.key) == category &&
-                isResumeWatchingRelevant(entry.key, resumeWatching) &&
-                isKeyBackupEnabled(category, creds)
+                SyncSnapshotPolicy.includePreviouslySynced(
+                    isResumeWatchingRelevant(entry.key, resumeWatching), entry.key, knownSyncedKeys,
+                )
         }
         val allSettings = context.getDefaultSharedPrefs().all.filter { entry ->
             entry.key.isTransferable() && classifyKey(entry.key) == category &&
-                isResumeWatchingRelevant(entry.key, resumeWatching) &&
-                isKeyBackupEnabled(category, creds)
-        }
-        if (allData.isEmpty() && allSettings.isEmpty()) {
-            SyncLog.d("getBackupForCategory(${category.key}): no keys found")
-            return null
+                SyncSnapshotPolicy.includePreviouslySynced(
+                    isResumeWatchingRelevant(entry.key, resumeWatching), entry.key, knownSyncedKeys,
+                )
         }
         SyncLog.d("getBackupForCategory(${category.key}): datastore=${allData.size} settings=${allSettings.size}")
         return BackupFile(
@@ -142,6 +182,11 @@ object SyncBackup {
             settings = buildBackupVars(allSettings),
         )
     }
+
+    fun emptyBackupFile(): BackupFile = BackupFile(
+        datastore = BackupVars(emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap()),
+        settings = BackupVars(emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap()),
+    )
 
     private fun isResumeWatchingRelevant(
         key: String,
@@ -180,203 +225,173 @@ object SyncBackup {
     // Restore
     // ------------------------------------------------------------------- //
 
-    fun restoreCategory(context: Context, category: SyncCategory, backupFile: BackupFile) {
-        restoreBackupVars(context, category, backupFile.datastore, isSettings = false)
-        restoreBackupVars(context, category, backupFile.settings, isSettings = true)
-        try {
-            val keys = getBackupFileKeys(backupFile)
-            SyncStorage.setCategorySyncedKeys(category, keys)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to save synced keys on restore: ${e.message}")
+    internal suspend fun restoreCategory(
+        category: SyncCategory,
+        backupFile: BackupFile,
+        expectedLocal: BackupFile,
+        credentials: SyncCredentialsSnapshot,
+        knownKeys: Set<String> = emptySet(),
+        dispatcher: CoroutineDispatcher,
+        preferences: SyncRestorePreferences,
+        isAllowed: () -> Boolean,
+        onWrite: (settings: Boolean, key: String, value: Any?) -> Unit = { _, _, _ -> },
+    ): SyncRestoreOutcome? {
+        data class FilePlan(
+            val settings: Boolean,
+            val incoming: Map<String, Any>,
+            val expected: Map<String, Any>,
+            val candidates: Set<String>,
+        )
+
+        fun filePlan(settings: Boolean, vars: BackupVars, expectedVars: BackupVars): FilePlan {
+            val incoming = vars.valuesByKey()
+            val expected = expectedVars.valuesByKey()
+            val candidates = (incoming.keys + if (isDynamicCategory(category)) knownKeys else emptySet())
+                .filter { it.isTransferable() && classifyKey(it) == category }
+                .toSet()
+            return FilePlan(settings, incoming, expected, candidates)
+        }
+
+        val files = listOf(
+            filePlan(false, backupFile.datastore, expectedLocal.datastore),
+            filePlan(true, backupFile.settings, expectedLocal.settings),
+        )
+
+        return SyncRestoreTransaction.execute(
+            dispatcher = dispatcher,
+            preferences = preferences,
+            isAllowed = { isAllowed() && isKeyRestoreEnabled(category, credentials) },
+            onWrite = onWrite,
+        ) { currentData, currentSettings ->
+            val currentByFile = mapOf(false to currentData, true to currentSettings)
+            val skippedKeys = mutableSetOf<String>()
+            val writes = mutableMapOf<Boolean, List<SyncRestoreWrite>>()
+
+            for (file in files) {
+                val current = currentByFile.getValue(file.settings)
+                val fileWrites = mutableListOf<SyncRestoreWrite>()
+                for (key in file.candidates) {
+                    if (!isDynamicCategory(category) && key !in file.incoming) continue
+                    if (isDynamicCategory(category) && key !in file.incoming && key !in current &&
+                        key !in file.expected
+                    ) continue
+                    if (!SyncRestorePolicy.unchangedSinceSnapshot(key, current, file.expected)) {
+                        skippedKeys.add(key)
+                        continue
+                    }
+
+                    val value = file.incoming[key]
+                    if (value == null) {
+                        if (isDynamicCategory(category) && key in knownKeys && key in current) {
+                            fileWrites.add(SyncRestoreWrite(key, null))
+                        }
+                        continue
+                    }
+                    if (current[key] != value) fileWrites.add(SyncRestoreWrite(key, value))
+                }
+                if (fileWrites.isNotEmpty()) writes[file.settings] = fileWrites
+            }
+            SyncRestorePlan(skippedKeys, writes)
         }
     }
 
-    private fun restoreBackupVars(
-        context: Context,
-        category: SyncCategory,
-        vars: BackupVars,
-        isSettings: Boolean,
-    ) {
-        val creds = SyncStorage.creds ?: SyncCreds()
-        val prefs = if (isSettings) context.getDefaultSharedPrefs() else context.getSharedPrefs()
-        val editor = editor(context, isSettings)
-
-        // FIXME: Не видаляти локальні ключі, доки не підтверджено повноту
-        // payload. Часткова відповідь сервера не повинна виглядати як видалення.
-        if (isDynamicCategory(category)) {
-            val incomingKeys = mutableSetOf<String>()
-            vars.bool?.keys?.let { incomingKeys.addAll(it) }
-            vars.int?.keys?.let { incomingKeys.addAll(it) }
-            vars.float?.keys?.let { incomingKeys.addAll(it) }
-            vars.long?.keys?.let { incomingKeys.addAll(it) }
-            vars.stringSet?.keys?.let { incomingKeys.addAll(it) }
-            vars.string?.keys?.let { incomingKeys.addAll(it) }
-
-            prefs.all.forEach { (k, _) ->
-                if (k.isTransferable() && classifyKey(k) == category &&
-                    isKeyRestoreEnabled(category, creds) && !incomingKeys.contains(k)
-                ) {
-                    editor.editor.remove(k)
-                }
-            }
-        }
-
-        vars.bool?.forEach { (k, v) ->
-            if (k.isTransferable() && isKeyRestoreEnabled(category, creds)) editor.setKeyRaw(k, v)
-        }
-        vars.int?.forEach { (k, v) ->
-            if (k.isTransferable() && isKeyRestoreEnabled(category, creds)) editor.setKeyRaw(k, v)
-        }
-        vars.float?.forEach { (k, v) ->
-            if (k.isTransferable() && isKeyRestoreEnabled(category, creds)) editor.setKeyRaw(k, v)
-        }
-        vars.long?.forEach { (k, v) ->
-            if (k.isTransferable() && isKeyRestoreEnabled(category, creds)) editor.setKeyRaw(k, v)
-        }
-        vars.stringSet?.forEach { (k, v) ->
-            if (k.isTransferable() && isKeyRestoreEnabled(category, creds)) editor.setKeyRaw(k, v)
-        }
-        vars.string?.forEach { (k, v) ->
-            if (k.isTransferable() && isKeyRestoreEnabled(category, creds)) {
-                val localVal = prefs.getString(k, null)
-                val cloudTs = SyncKeyPath.extractTimestamp(v)
-                val localTs = SyncKeyPath.extractTimestamp(localVal)
-                if (localVal == null || SyncTime.shouldRestore(cloudTs, localTs)) {
-                    editor.setKeyRaw(k, v)
-                }
-            }
-        }
-        editor.apply()
+    private fun BackupVars.valuesByKey(): Map<String, Any> = buildMap {
+        bool?.let(::putAll)
+        int?.let(::putAll)
+        string?.let(::putAll)
+        float?.let(::putAll)
+        long?.let(::putAll)
+        stringSet?.forEach { (key, value) -> if (value != null) put(key, value) }
     }
 
     // ------------------------------------------------------------------- //
     // Merge
     // ------------------------------------------------------------------- //
 
-    fun mergeBackupFiles(
-        local: BackupFile?,
+    internal fun mergeBackupFiles(
+        category: SyncCategory,
+        local: BackupFile,
         cloud: BackupFile?,
-        localCategoryTs: Long,
-        cloudPayloadTs: Long,
-        isLocallyDirty: Boolean = false,
-    ): BackupFile? {
-        if (local == null) return cloud
+        baseline: SyncCategoryBaseline,
+        cloudHash: String,
+    ): BackupFile {
         if (cloud == null) return local
-        // FIXME: Закладки надалі слід зливати як атомарні пари
-        // result_watch_state + result_watch_state_data, а не як незалежні мапи.
-        val sampleKey = local.datastore.string?.keys?.firstOrNull()
-            ?: local.settings.string?.keys?.firstOrNull()
-            ?: local.datastore.bool?.keys?.firstOrNull()
-            ?: local.settings.bool?.keys?.firstOrNull()
-            ?: cloud.datastore.string?.keys?.firstOrNull()
-            ?: cloud.settings.string?.keys?.firstOrNull()
-        val category = sampleKey?.let { classifyKey(it) } ?: SyncCategory.SETTINGS
         return BackupFile(
-            datastore = mergeBackupVars(local.datastore, cloud.datastore, localCategoryTs, cloudPayloadTs, category, isLocallyDirty),
-            settings = mergeBackupVars(local.settings, cloud.settings, localCategoryTs, cloudPayloadTs, category, isLocallyDirty),
+            datastore = mergeBackupVars(category, "datastore", local.datastore, cloud.datastore, baseline, cloudHash),
+            settings = mergeBackupVars(category, "settings", local.settings, cloud.settings, baseline, cloudHash),
         )
     }
 
     private fun mergeBackupVars(
+        category: SyncCategory,
+        section: String,
         local: BackupVars,
         cloud: BackupVars,
-        localCategoryTs: Long,
-        cloudPayloadTs: Long,
-        category: SyncCategory,
-        isLocallyDirty: Boolean,
+        baseline: SyncCategoryBaseline,
+        cloudHash: String,
     ): BackupVars = BackupVars(
-        bool = mergeCategoryMap(category, local.bool, cloud.bool, localCategoryTs, cloudPayloadTs, local.string, cloud.string, isLocallyDirty),
-        int = mergeCategoryMap(category, local.int, cloud.int, localCategoryTs, cloudPayloadTs, local.string, cloud.string, isLocallyDirty),
-        float = mergeCategoryMap(category, local.float, cloud.float, localCategoryTs, cloudPayloadTs, local.string, cloud.string, isLocallyDirty),
-        long = mergeCategoryMap(category, local.long, cloud.long, localCategoryTs, cloudPayloadTs, local.string, cloud.string, isLocallyDirty),
-        string = mergeCategoryMap(category, local.string, cloud.string, localCategoryTs, cloudPayloadTs, local.string, cloud.string, isLocallyDirty),
-        stringSet = mergeCategoryMap(category, local.stringSet, cloud.stringSet, localCategoryTs, cloudPayloadTs, local.string, cloud.string, isLocallyDirty),
+        bool = mergeCategoryMap(category, section, "_Bool", local.bool, cloud.bool, local.string, cloud.string, baseline, cloudHash),
+        int = mergeCategoryMap(category, section, "_Int", local.int, cloud.int, local.string, cloud.string, baseline, cloudHash),
+        float = mergeCategoryMap(category, section, "_Float", local.float, cloud.float, local.string, cloud.string, baseline, cloudHash),
+        long = mergeCategoryMap(category, section, "_Long", local.long, cloud.long, local.string, cloud.string, baseline, cloudHash),
+        string = mergeCategoryMap(category, section, "_String", local.string, cloud.string, local.string, cloud.string, baseline, cloudHash),
+        stringSet = mergeCategoryMap(category, section, "_StringSet", local.stringSet, cloud.stringSet, local.string, cloud.string, baseline, cloudHash),
     )
 
     private fun <T> mergeCategoryMap(
         category: SyncCategory,
+        section: String,
+        type: String,
         local: Map<String, T>?,
         cloud: Map<String, T>?,
-        localCategoryTs: Long,
-        cloudPayloadTs: Long,
         localStrings: Map<String, String>?,
         cloudStrings: Map<String, String>?,
-        isLocallyDirty: Boolean = false,
+        baseline: SyncCategoryBaseline,
+        cloudHash: String,
     ): Map<String, T>? {
         if (local == null && cloud == null) return null
-
-        val lastSyncedKeys = if (isDynamicCategory(category)) {
-            SyncStorage.getCategorySyncedKeys(category)
-        } else emptySet()
-
-        if (local == null) {
-            val nonNullCloud = cloud ?: return null
-            if (localCategoryTs == 0L || !isDynamicCategory(category) || lastSyncedKeys.isEmpty()) return nonNullCloud
-            return nonNullCloud.filter { (key, _) ->
-                val inLastSync = lastSyncedKeys.contains(key)
-                if (!inLastSync) true else getSpecificKeyTimestamp(key, category, cloudStrings) > localCategoryTs
-            }
-        }
-        if (cloud == null) {
-            val nonNullLocal = local
-            if (localCategoryTs == 0L || !isDynamicCategory(category) || lastSyncedKeys.isEmpty()) return nonNullLocal
-            return nonNullLocal.filter { (key, _) ->
-                val inLastSync = lastSyncedKeys.contains(key)
-                if (!inLastSync) true else getSpecificKeyTimestamp(key, category, localStrings) > localCategoryTs
-            }
-        }
-
+        val localValues = local.orEmpty()
+        val cloudValues = cloud.orEmpty()
+        val dynamic = isDynamicCategory(category)
         val merged = HashMap<String, T>()
-        for ((key, localVal) in local) {
-            val cloudVal = cloud[key]
-            if (cloudVal != null) {
-                val localTs = getSpecificKeyTimestamp(key, category, localStrings)
-                val cloudTs = getSpecificKeyTimestamp(key, category, cloudStrings)
-                if (localTs > 0L || cloudTs > 0L) {
-                    merged[key] = if (cloudTs > localTs) cloudVal else localVal
-                } else {
-                    merged[key] = if (cloudPayloadTs > localCategoryTs && !isLocallyDirty) cloudVal else localVal
+
+        for ((key, localValue) in localValues) {
+            val identity = SyncBaselinePolicy.valueIdentity(section, type, key)
+            val acknowledgedValueHash = baseline.valueHashes[identity]
+            val localValueHash = SyncBaselinePolicy.valueHash(type, localValue as Any)
+            val cloudValue = cloudValues[key]
+            if (cloudValue != null) {
+                val cloudValueHash = SyncBaselinePolicy.valueHash(type, cloudValue as Any)
+                val localItemTs = getSpecificKeyTimestamp(key, category, localStrings)
+                val cloudItemTs = getSpecificKeyTimestamp(key, category, cloudStrings)
+                merged[key] = when {
+                    acknowledgedValueHash != null && localValueHash == acknowledgedValueHash &&
+                        cloudValueHash != acknowledgedValueHash -> cloudValue
+                    acknowledgedValueHash != null && cloudValueHash == acknowledgedValueHash &&
+                        localValueHash != acknowledgedValueHash -> localValue
+                    localValueHash == cloudValueHash -> localValue
+                    cloudItemTs > localItemTs -> cloudValue
+                    else -> localValue
                 }
             } else {
-                val itemTs = getSpecificKeyTimestamp(key, category, localStrings)
-                if (itemTs > 0L) {
-                    if (localCategoryTs == 0L || lastSyncedKeys.isEmpty()) {
-                        merged[key] = localVal
-                    } else {
-                        val inLastSync = lastSyncedKeys.contains(key)
-                        if (!inLastSync) merged[key] = localVal
-                        else if (itemTs > localCategoryTs) merged[key] = localVal
-                    }
-                } else {
-                    if (localCategoryTs == 0L) {
-                        merged[key] = localVal
-                    } else if (cloudPayloadTs > localCategoryTs && !isLocallyDirty && lastSyncedKeys.contains(key)) {
-                        // was deleted on cloud
-                    } else {
-                        merged[key] = localVal
-                    }
-                }
+                // The fetched payload is hash-validated; key-level omission remains authoritative
+                // even when this account has already acknowledged that category hash.
+                val remotelyDeleted = dynamic && key in baseline.knownKeys && baseline.hash.isNotEmpty() &&
+                    cloudHash.isNotEmpty() && acknowledgedValueHash != null &&
+                    localValueHash == acknowledgedValueHash
+                if (!remotelyDeleted) merged[key] = localValue
             }
         }
-        for ((key, cloudVal) in cloud) {
-            if (!local.containsKey(key)) {
-                val itemTs = getSpecificKeyTimestamp(key, category, cloudStrings)
-                if (itemTs > 0L) {
-                    if (localCategoryTs == 0L || lastSyncedKeys.isEmpty()) {
-                        merged[key] = cloudVal
-                    } else {
-                        val inLastSync = lastSyncedKeys.contains(key)
-                        if (!inLastSync) merged[key] = cloudVal
-                        else if (itemTs > localCategoryTs) merged[key] = cloudVal
-                    }
-                } else {
-                    if (localCategoryTs == 0L) {
-                        merged[key] = cloudVal
-                    } else if (cloudPayloadTs > localCategoryTs && !isLocallyDirty) {
-                        merged[key] = cloudVal
-                    }
-                }
-            }
+
+        for ((key, cloudValue) in cloudValues) {
+            if (localValues.containsKey(key)) continue
+            val identity = SyncBaselinePolicy.valueIdentity(section, type, key)
+            val acknowledgedValueHash = baseline.valueHashes[identity]
+            val cloudValueHash = SyncBaselinePolicy.valueHash(type, cloudValue as Any)
+            val localDeletedUnchangedCloudValue = dynamic && key in baseline.knownKeys &&
+                baseline.hash.isNotEmpty() && acknowledgedValueHash != null &&
+                cloudValueHash == acknowledgedValueHash
+            if (!localDeletedUnchangedCloudValue) merged[key] = cloudValue
         }
         return merged
     }
