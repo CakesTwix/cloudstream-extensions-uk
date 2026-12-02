@@ -28,9 +28,13 @@ import com.lagradost.model.AnimeResponse
 import com.lagradost.model.Response
 import com.lagradost.model.SeasonResponse
 import com.lagradost.model.SeriesData
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.URLEncoder
 
 class CoaninetProvider : MainAPI() {
 
@@ -80,14 +84,18 @@ class CoaninetProvider : MainAPI() {
         }
     }
 
-    override suspend fun search(query: String): List<SearchResponse> {
-//        d("search", "query:$query")
-        val url = "$mainUrl/api/public/film/catalog?search=$query"
-//        d("DEBUG search", "url:$url")
-        val document = app.get(url).document
-//        d("DEBUG search", "document:$document")
-        val readValue = mapper.readValue<Response>(document.select("body").html())
-//        d("DEBUG search", "readValue:$readValue")
+    private suspend fun searchVariant(variant: String): List<SearchResponse> {
+        val encodedQuery = URLEncoder.encode(variant, "UTF-8")
+        val url = "$mainUrl/api/public/film/catalog?search=$encodedQuery"
+        val rawText = try {
+            app.get(url).text
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val readValue = runCatching { mapper.readValue<Response>(rawText) }.getOrNull()
+            ?: return emptyList()
 
         return readValue.data.map {
             val data = it.data
@@ -95,10 +103,27 @@ class CoaninetProvider : MainAPI() {
             val itemUrl = "$mainUrl/catalog/${data.filmSeoSlug}/${data.seoSlug}"
             val posterUrl = data.preview.previewMain
             newMovieSearchResponse(title, itemUrl, TvType.Movie) {
-//                d("newMovieSearchResponse", "posterUrl:$posterUrl")
                 this.posterUrl = posterUrl
             }
         }
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val variants = buildCoaninetSearchVariants(query)
+        if (variants.isEmpty()) return emptyList()
+
+        val initialResults = coroutineScope {
+            variants.take(2)
+                .map { variant -> async { searchVariant(variant) } }
+                .awaitAll()
+                .flatten()
+                .distinctBy { it.url }
+        }
+        if (initialResults.isNotEmpty() || variants.size <= 2) {
+            return initialResults
+        }
+
+        return searchVariant(variants[2]).distinctBy { it.url }
     }
 
     override suspend fun load(url: String): LoadResponse {
@@ -197,9 +222,7 @@ class CoaninetProvider : MainAPI() {
 
     private fun getActors() = emptyList<String>()
 
-    private fun getGenres(document: Document) =
-        document.select("h5.film-info__row_value h6 film-info__row_value_links > a")
-            .map { it.text() }
+    private fun getGenres(document: Document) = extractCoaninetGenres(document)
 
 
     private fun getDescription(document: Document) =
@@ -215,7 +238,7 @@ class CoaninetProvider : MainAPI() {
     ): List<Episode> = coroutineScope {
 //        d("DEBUG getSeasonEpisodes", "seasonUrl:$seasonUrl parentUrl:$parentUrl")
 
-        val seasonUrlName = seasonUrl.substringAfterLast('/')
+        val seasonUrlName = extractCoaninetSeasonSlug(seasonUrl, parentUrl)
         val seasonUrlNameRawResponseText = app.get("$episodeRequestUrl$seasonUrlName").text
         val seasonId = mapper.readValue<SeasonResponse>(seasonUrlNameRawResponseText).data?.id
 
@@ -269,15 +292,13 @@ class CoaninetProvider : MainAPI() {
             ?.selectFirst("div.seasons-tab__meta")
             ?.select("span")
             ?.first()
-            ?.text()?.toInt() ?: 0
+            ?.text()?.trim()?.toIntOrNull() ?: 0
     }
 
     private fun getPagePosterUrl(document: Document) =
         document.selectFirst("div.film-info__preview > img")?.attr("src") ?: ""
 
-    private fun getPageEngTitle(document: Document) =
-        document.selectFirst("span.film-info__row_name:contains(Оригінальна назва:)")?.text()
-            ?.trim()
+    private fun getPageEngTitle(document: Document) = extractCoaninetEngTitle(document)
 
     private fun getPageTitle(document: Document) = document.selectFirst(".film-info__preview img")
         ?.attr("alt") ?: ""

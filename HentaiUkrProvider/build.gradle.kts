@@ -1,5 +1,5 @@
 // use an integer for version numbers
-version = 6
+version = 7
 
 dependencies {
     implementation(libs.gson)
@@ -21,7 +21,7 @@ cloudstream {
      * 2: Slow
      * 3: Beta only
      * */
-    status = 1 // will be 3 if unspecified
+    status = 0 // will be 3 if unspecified
     tvTypes = listOf(
         "NSFW",
     )

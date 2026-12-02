@@ -22,8 +22,10 @@ import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
+import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.M3u8Helper
+import kotlinx.coroutines.CancellationException
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
@@ -50,7 +52,7 @@ class BambooUAProvider : MainAPI() {
         "$mainUrl/voice/page/" to "Озвучення",
         "$mainUrl/tv-show/page/" to "ТВ-шоу",
         "$mainUrl/done/page/" to "Завершені",
-        "$mainUrl/world-bl/page/" to "Світ ЛГБТ",
+        "$mainUrl/zhanr/bl/page/" to "Світ ЛГБТ",
         "$mainUrl/now/page/" to "Поточні",
     )
 
@@ -73,15 +75,15 @@ class BambooUAProvider : MainAPI() {
     ): HomePageResponse {
         val document = app.get(request.data + page).document
 
-        val home = document.select(animeSelector).map {
+        val home = document.select(animeSelector).mapNotNull {
             it.toSearchResponse()
         }
         return newHomePageResponse(request.name, home)
     }
 
-    private fun Element.toSearchResponse(): AnimeSearchResponse {
-        val title = this.selectFirst(titleSelector)?.text()?.trim().toString()
-        val href = this.selectFirst(hrefSelector)?.attr("href").toString()
+    private fun Element.toSearchResponse(): AnimeSearchResponse? {
+        val title = this.selectFirst(titleSelector)?.text()?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val href = this.selectFirst(hrefSelector)?.attr("href")?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val posterUrl = this.selectFirst(posterSelector)?.attr("src")?.let {
             if (it.startsWith("http")) it else "$mainUrl$it"
         }
@@ -109,7 +111,7 @@ class BambooUAProvider : MainAPI() {
             )
         ).document
 
-        return document.select(animeSelector).map {
+        return document.select(animeSelector).mapNotNull {
             it.toSearchResponse()
         }
     }
@@ -124,25 +126,20 @@ class BambooUAProvider : MainAPI() {
         val title = gJson.graph[0].name
         val poster = document.selectFirst("meta[property=og:image]")?.attr("content")
             ?: document.selectFirst("div.poster img")?.attr("src")
-        val tags = document.select(genresSelector).map { it.text() }
+        val tags = extractBambooTags(document)
         val year = document.select(yearSelector).text().toIntOrNull()
-
-        val tvType = with(tags) {
-            when {
-                contains("Аніме") -> TvType.Anime
-                contains("Кіно") -> TvType.Movie
-                else -> TvType.AsianDrama
-            }
-        }
+        val tvType = detectBambooTvType(url, tags)
         val description = gJson.graph[0].description
 
-        val recommendations = document.select(".favorites-slider article.swiper-slide").map {
+        val recommendations = document.select(".favorites-slider article.swiper-slide").mapNotNull {
             it.toSearchResponse()
         }
         val trailer = extractBambooTrailer(document)
+        val ashdiIframes = extractBambooAshdiIframes(document)
 
         val subEpisodes = mutableListOf<Episode>()
         val dubEpisodes = mutableListOf<Episode>()
+        var hasPlaylistMedia = false
 
         // Витягуємо playlist JSON зі скрипту сторінки
         val pageHtml = document.html()
@@ -150,6 +147,7 @@ class BambooUAProvider : MainAPI() {
 
         if (playlistJson != null) {
             val playlist = Gson().fromJson(playlistJson, Array<PlaylistGroup>::class.java)
+            hasPlaylistMedia = playlist.any { bambooPlaylistFiles(it).isNotEmpty() }
             playlist.forEach { group ->
                 val isDub = isBambooDubGroup(group.title)
                 val isSub = isBambooSubtitleGroup(group.title)
@@ -171,9 +169,50 @@ class BambooUAProvider : MainAPI() {
             }
         }
 
+        if (tvType != TvType.Movie && dubEpisodes.isEmpty() && subEpisodes.isEmpty()) {
+            val serialIframe = ashdiIframes.firstOrNull { it.contains("/serial/", ignoreCase = true) }
+            if (serialIframe != null) {
+                try {
+                    val ashdiHtml = app.get(serialIframe, referer = "$mainUrl/").text
+                    val ashdiJson = bambooSerialPlaylistRegex.find(ashdiHtml)?.groupValues?.get(1)
+                    if (ashdiJson != null) {
+                        val ashdiGroups = Gson().fromJson(ashdiJson, Array<PlaylistGroup>::class.java).orEmpty()
+                        ashdiGroups.forEach { group ->
+                            val isSub = group.title?.contains("Суб", ignoreCase = true) == true
+                            val target = if (isSub) subEpisodes else dubEpisodes
+                            fun collectEpisodes(items: List<PlaylistEpisode>, seasonNum: Int) {
+                                items.forEachIndexed { idx, item ->
+                                    val nested = item.folder
+                                    if (!nested.isNullOrEmpty()) {
+                                        val nextSeason = item.title?.filter { it.isDigit() }?.toIntOrNull() ?: (idx + 1)
+                                        collectEpisodes(nested, nextSeason)
+                                    } else {
+                                        val file = item.file?.takeUnless(::isBambooSponsorVideo) ?: return@forEachIndexed
+                                        val epNum = item.title?.filter { it.isDigit() }?.toIntOrNull() ?: (idx + 1)
+                                        target.add(
+                                            newEpisode(file) {
+                                                this.name = item.title.orEmpty()
+                                                this.season = seasonNum
+                                                this.episode = epNum
+                                                this.data = file
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            collectEpisodes(group.folder.orEmpty(), 1)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         // Return to app
         return if (tvType != TvType.Movie) {
-            newAnimeLoadResponse(title, url, tvType) {
+            val response = newAnimeLoadResponse(title, url, tvType) {
                 this.posterUrl = poster
                 this.year = year
                 this.plot = description
@@ -183,13 +222,19 @@ class BambooUAProvider : MainAPI() {
                 this.addEpisodes(DubStatus.Subbed, subEpisodes)
                 trailer?.let { addTrailer(it, addRaw = it.contains(".m3u8", ignoreCase = true)) }
             }
+            if (dubEpisodes.isEmpty() && subEpisodes.isEmpty()) {
+                response.comingSoon = true
+            }
+            response
         } else {
+            val hasPlayableMedia = hasPlaylistMedia || ashdiIframes.isNotEmpty()
             newMovieLoadResponse(title, url, tvType, url) {
                 this.posterUrl = poster
                 this.year = year
                 this.plot = description
                 this.tags = tags
                 this.recommendations = recommendations
+                this.comingSoon = !hasPlayableMedia
                 trailer?.let { addTrailer(it, addRaw = it.contains(".m3u8", ignoreCase = true)) }
             }
         }
@@ -202,8 +247,14 @@ class BambooUAProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        var found = false
+        val emit: (ExtractorLink) -> Unit = { link ->
+            found = true
+            callback(link)
+        }
+
         // Movie — data це URL сторінки
-        if (data.startsWith("https://bambooua.com")) {
+        if (data.startsWith(mainUrl)) {
             val document = app.get(data).document
             val pageHtml = document.html()
             val playlistJson = playlistRegex.find(pageHtml)?.groupValues?.get(1)
@@ -215,11 +266,31 @@ class BambooUAProvider : MainAPI() {
                             source = group.title.orEmpty().ifBlank { "BambooUA" },
                             streamUrl = file,
                             referer = "$mainUrl/"
-                        ).forEach(callback)
+                        ).forEach(emit)
                     }
                 }
             }
-            return true
+
+            extractBambooAshdiIframes(document).forEach { iframeUrl ->
+                try {
+                    val ashdiHtml = app.get(iframeUrl, referer = "$mainUrl/").text
+                    val (streamUrl, subtitles) = extractBambooAshdiStream(ashdiHtml)
+                    if (!streamUrl.isNullOrBlank()) {
+                        M3u8Helper.generateM3u8(
+                            source = "BambooUA (Ashdi)",
+                            streamUrl = streamUrl,
+                            referer = "https://ashdi.vip/"
+                        ).forEach(emit)
+                    }
+                    subtitles.forEach { (subLang, subUrl) ->
+                        subtitleCallback(newSubtitleFile(subLang, subUrl))
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+            return found
         }
 
         // Serial — data це пряме m3u8 посилання
@@ -229,9 +300,9 @@ class BambooUAProvider : MainAPI() {
             source = "BambooUA",
             streamUrl = data,
             referer = "$mainUrl/"
-        ).forEach(callback)
+        ).forEach(emit)
 
-        return true
+        return found
     }
 
     data class PlaylistGroup(
@@ -242,8 +313,85 @@ class BambooUAProvider : MainAPI() {
 
     data class PlaylistEpisode(
         val title: String? = null,
-        val file: String? = null
+        val file: String? = null,
+        val folder: List<PlaylistEpisode>? = null
     )
+}
+
+private val bambooAshdiFileRegex = Regex("""file\s*:\s*['"]([^'"]+\.m3u8[^'"]*)['"]""")
+private val bambooDirectM3u8Regex = Regex("""(https?://[^'"\s]+\.m3u8[^'"\s]*)""")
+private val bambooAshdiSubtitleRegex = Regex("""subtitle\s*:\s*['"]([^'"]*)['"]""")
+private val bambooSerialPlaylistRegex = Regex("""file:'(\[.*])'""", RegexOption.DOT_MATCHES_ALL)
+
+internal fun extractBambooTags(document: Document): List<String> {
+    val primary = document.select("span.full_cat a")
+        .map { it.text().trim() }
+        .filter { it.isNotBlank() }
+    val tags = if (primary.isNotEmpty()) {
+        primary
+    } else {
+        document.select("a[href*='/zhanr/']")
+            .map { it.text().trim() }
+            .filter { it.isNotBlank() }
+    }
+    return tags.distinct()
+}
+
+internal fun detectBambooTvTypeName(url: String, tags: List<String>): String = when {
+    tags.any { it.equals("Аніме", ignoreCase = true) } || url.contains("/anime/") -> "Anime"
+    tags.any { it.equals("Кіно", ignoreCase = true) } || url.contains("/cinema/") -> "Movie"
+    else -> "AsianDrama"
+}
+
+internal fun detectBambooTvType(url: String, tags: List<String>): TvType = when (detectBambooTvTypeName(url, tags)) {
+    "Anime" -> TvType.Anime
+    "Movie" -> TvType.Movie
+    else -> TvType.AsianDrama
+}
+
+internal fun extractBambooAshdiIframes(document: Document): List<String> {
+    val trailerIds = document.select(".player-footer_tabs a[href]")
+        .filter { it.text().contains("трейлер", ignoreCase = true) }
+        .map { it.attr("href").trim().removePrefix("#") }
+        .filter { it.isNotBlank() }
+        .toSet()
+
+    return document.select("iframe[src], iframe[data-src]")
+        .filterNot { iframe ->
+            trailerIds.isNotEmpty() && iframe.parents().any { it.id() in trailerIds }
+        }
+        .mapNotNull { iframe ->
+            val raw = iframe.attr("src").ifBlank { iframe.attr("data-src") }
+            normalizeBambooTrailerUrl(raw)
+        }
+        .filter { it.contains("ashdi.vip", ignoreCase = true) }
+        .distinct()
+}
+
+internal fun extractBambooAshdiStream(html: String): Pair<String?, List<Pair<String, String>>> {
+    val streamUrl = bambooAshdiFileRegex.find(html)?.groupValues?.get(1)?.trim()
+        ?: bambooDirectM3u8Regex.find(html)?.groupValues?.get(1)?.trim()
+
+    val rawSubtitles = bambooAshdiSubtitleRegex.find(html)?.groupValues?.get(1).orEmpty()
+    val subtitles = rawSubtitles.split(",")
+        .mapNotNull { entry ->
+            val clean = entry.trim().trimEnd(',')
+            if (clean.isBlank()) return@mapNotNull null
+
+            val start = clean.indexOf('[')
+            val end = clean.indexOf(']')
+            if (start >= 0 && end > start) {
+                val lang = clean.substring(start + 1, end).trim()
+                val subUrl = normalizeBambooTrailerUrl(clean.substring(end + 1)) ?: return@mapNotNull null
+                if (lang.isBlank()) null else lang to subUrl
+            } else {
+                val subUrl = normalizeBambooTrailerUrl(clean) ?: return@mapNotNull null
+                "Українські" to subUrl
+            }
+        }
+        .distinctBy { it.second }
+
+    return streamUrl to subtitles
 }
 
 /** Відкидає службовий sponsor-ролик, який сайт додає до playlist перед контентом. */

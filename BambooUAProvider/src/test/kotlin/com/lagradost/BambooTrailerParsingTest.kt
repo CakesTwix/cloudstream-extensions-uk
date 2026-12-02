@@ -64,4 +64,57 @@ class BambooTrailerParsingTest {
 
         assertNull(extractBambooTrailer(document))
     }
+
+    @Test
+    fun `extractBambooTags falls back to zhanr links when full_cat is empty`() {
+        val doc = Jsoup.parse(
+            """
+            <div>
+                <a href="https://bambooua.com/zhanr/povsiakdennist/">Повсякденність</a>
+                <a href="https://bambooua.com/zhanr/drama/">Драма</a>
+                <a href="https://bambooua.com/zhanr/drama/">Драма</a>
+            </div>
+            """.trimIndent()
+        )
+        assertEquals(listOf("Повсякденність", "Драма"), extractBambooTags(doc))
+    }
+
+    @Test
+    fun `detectBambooTvTypeName identifies Movie from cinema url even without Кіно tag`() {
+        assertEquals("Movie", detectBambooTvTypeName("https://bambooua.com/cinema/1202-cottontail.html", listOf("Драма")))
+        assertEquals("Anime", detectBambooTvTypeName("https://bambooua.com/anime/1-test.html", emptyList()))
+        assertEquals("AsianDrama", detectBambooTvTypeName("https://bambooua.com/dorama/1044-test.html", listOf("Драма")))
+    }
+
+    @Test
+    fun `extractBambooAshdiIframes excludes trailer iframe and keeps ashdi player`() {
+        val doc = Jsoup.parse(
+            """
+            <div class="player-footer_tabs">
+                <a href="#player_1">Плеєр</a>
+                <a href="#player_trailer">Трейлер</a>
+            </div>
+            <div id="player_1"><iframe src="https://ashdi.vip/vod/298160"></iframe></div>
+            <div id="player_trailer"><iframe src="https://ashdi.vip/vod/999999"></iframe></div>
+            """.trimIndent()
+        )
+        assertEquals(listOf("https://ashdi.vip/vod/298160"), extractBambooAshdiIframes(doc))
+    }
+
+    @Test
+    fun `extractBambooAshdiStream parses m3u8 and subtitles`() {
+        val html = """
+            file: 'https://ashdi.vip/video02/cottontail/index.m3u8',
+            subtitle: '[Українські]https://ashdi.vip/sub/ua.vtt,[Англійські]https://ashdi.vip/sub/en.vtt'
+        """.trimIndent()
+        val (stream, subs) = extractBambooAshdiStream(html)
+        assertEquals("https://ashdi.vip/video02/cottontail/index.m3u8", stream)
+        assertEquals(
+            listOf(
+                "Українські" to "https://ashdi.vip/sub/ua.vtt",
+                "Англійські" to "https://ashdi.vip/sub/en.vtt",
+            ),
+            subs,
+        )
+    }
 }

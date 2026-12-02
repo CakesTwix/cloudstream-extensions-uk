@@ -110,6 +110,69 @@ class UAFlixParsingTest {
     }
 
     @Test
+    fun `extractUAFlixPlayerTabs keeps all non-youtube tabs with labels`() {
+        val document = Jsoup.parse(
+            """
+            <div class="tabs-sel">
+                <span class="tabs-link">Дивитись онлайн</span>
+                <span class="tabs-link">Плеєр #2 (субтитри)</span>
+                <span class="tabs-link">Трейлер</span>
+            </div>
+            <div class="tabs-b video-box"><iframe src="https://zetvideo.net/vod/75665"></iframe></div>
+            <div class="tabs-b video-box"><iframe src="//ashdi.vip/vod/306392"></iframe></div>
+            <div class="tabs-b video-box"><iframe src="https://www.youtube.com/embed/1NIQPc5N4_g"></iframe></div>
+            """.trimIndent()
+        )
+
+        assertEquals(
+            listOf(
+                UAFlixPlayerTab("", "https://zetvideo.net/vod/75665"),
+                UAFlixPlayerTab("Плеєр #2 (субтитри)", "https://ashdi.vip/vod/306392"),
+            ),
+            extractUAFlixPlayerTabs(document),
+        )
+    }
+
+    @Test
+    fun `parseUAFlixSubtitles splits comma-separated subtitles`() {
+        val subs = parseUAFlixSubtitles(
+            "[Українські]https://ashdi.vip/player/subtitle/306392_ua.vtt,[Англійські]https://ashdi.vip/player/subtitle/306392_en.vtt,"
+        )
+        assertEquals(
+            listOf(
+                UAFlixSubtitle("Українські", "https://ashdi.vip/player/subtitle/306392_ua.vtt"),
+                UAFlixSubtitle("Англійські", "https://ashdi.vip/player/subtitle/306392_en.vtt"),
+            ),
+            subs,
+        )
+    }
+
+    @Test
+    fun `extractUAFlixMaxPage finds max page ignoring arrows`() {
+        val doc = Jsoup.parse(
+            """
+            <ul class="pagination">
+                <li><span>&laquo;</span></li>
+                <li class="active"><span>1</span></li>
+                <li><a href="/serials/demo/?page=2">2</a></li>
+                <li><a href="/serials/demo/?page=3">3</a></li>
+                <li><a href="/serials/demo/?page=2">Наступна</a></li>
+            </ul>
+            """.trimIndent()
+        )
+        assertEquals(3, extractUAFlixMaxPage(doc))
+        assertEquals(1, extractUAFlixMaxPage(Jsoup.parse("<div></div>")))
+    }
+
+    @Test
+    fun `ashdi player host uses https ashdi vip referer`() {
+        assertEquals(
+            "https://ashdi.vip/",
+            uaFlixPlayerReferer("https://ashdi.vip/vod/306392"),
+        )
+    }
+
+    @Test
     fun `content with video player is not marked as coming soon even if premiere button exists`() {
         val document = Jsoup.parse(
             """

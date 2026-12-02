@@ -3,13 +3,19 @@ package com.lagradost
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.M3u8Helper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.jsoup.nodes.Comment
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.nio.charset.StandardCharsets
+import java.util.Collections
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 class SimpsonsUATvProvider : MainAPI() {
 
@@ -159,7 +165,7 @@ class SimpsonsUATvProvider : MainAPI() {
         try {
             val catalogUrl = if (page == 1) request.data else "${request.data}page/$page/"
             val doc = app.get(catalogUrl, headers = headers()).document
-            val items = doc.select("#dle-content div.movie_item").take(20).mapNotNull { el ->
+            val items = doc.select("#dle-content div.movie_item").mapNotNull { el ->
                 val href = el.selectFirst("a")?.attr("href")
                     ?.takeIf { isValidContentUrl(it) }
                     ?.let { fixUrl(it) }
@@ -177,31 +183,66 @@ class SimpsonsUATvProvider : MainAPI() {
             }
             if (items.isNotEmpty()) {
                 homePageLists.add(HomePageList(request.name, items, isHorizontalImages = request.horizontalImages))
-                hasNextPage = true
+                hasNextPage = doc.select("a[href*=/page/${page + 1}/]").isNotEmpty()
             }
-        } catch (e: Exception) { hasNextPage = false }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            hasNextPage = false
+        }
 
         return if (homePageLists.isNotEmpty())
             newHomePageResponse(homePageLists, hasNext = hasNextPage) else null
     }
 
+    @Volatile
+    private var cachedCatalog: List<SimpsonsCatalogEntry>? = null
+
+    private suspend fun loadCatalogEntries(): List<SimpsonsCatalogEntry> = coroutineScope {
+        cachedCatalog?.takeIf { it.isNotEmpty() }?.let { return@coroutineScope it }
+
+        val urls = listOf(
+            "$mainUrl/multserialy-ukrainskoyu/",
+            "$mainUrl/multserialy-ukrainskoyu/page/2/",
+        )
+        val entries = urls.map { pageUrl ->
+            async {
+                try {
+                    val doc = app.get(pageUrl, headers = headers()).document
+                    doc.select("#dle-content div.movie_item").mapNotNull { el ->
+                        val href = el.selectFirst("a")?.attr("href")
+                            ?.takeIf { isValidContentUrl(it) }
+                            ?.let { fixUrl(it) }
+                            ?: return@mapNotNull null
+                        SimpsonsCatalogEntry(
+                            title = fallbackTitle(href),
+                            href = href,
+                            posterUrl = extractImageUrl(el),
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        }.awaitAll()
+            .flatten()
+            .distinctBy { it.href }
+
+        if (entries.isNotEmpty()) {
+            cachedCatalog = entries
+        }
+        entries
+    }
+
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val encodedQuery = java.net.URLEncoder.encode(query, StandardCharsets.UTF_8.name())
-        val document = app.get("$mainUrl/?s=$encodedQuery", headers = headers()).document
-        return document.select("#dle-content div.movie_item").mapNotNull { el ->
-            val href = el.selectFirst("a")?.attr("href")
-                ?.takeIf { isValidContentUrl(it) }
-                ?.let { fixUrl(it) }
-                ?: return@mapNotNull null
-            val posterUrl = extractImageUrl(el)
-            var title = getTitleFromComment(el)
-            if (title.isNullOrBlank()) {
-                title = fallbackTitle(href)
-            }
-            newAnimeSearchResponse(title, href, TvType.Cartoon) {
-                this.posterUrl = convertToPortraitProxy(posterUrl)
+        if (query.isBlank()) return emptyList()
+        return filterSimpsonsCatalog(loadCatalogEntries(), query).map { entry ->
+            newAnimeSearchResponse(entry.title, entry.href, TvType.Cartoon) {
+                this.posterUrl = convertToPortraitProxy(entry.posterUrl)
                 this.posterHeaders = mapOf("Referer" to mainUrl)
             }
         }
@@ -211,18 +252,32 @@ class SimpsonsUATvProvider : MainAPI() {
         sectionUrl: String,
         sectionLabel: String,
         seasonNum: Int,
-        into: MutableList<Episode>
-    ) {
-        val doc = try { app.get(sectionUrl, headers = headers()).document } catch (e: Exception) { return }
+        visited: MutableSet<String>,
+        depth: Int = 0,
+        semaphore: Semaphore = Semaphore(4),
+    ): List<Episode> {
+        if (depth > 2 || !visited.add(sectionUrl)) return emptyList()
+        val doc = try {
+            semaphore.withPermit {
+                app.get(sectionUrl, headers = headers()).document
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return emptyList()
+        }
         val episodeCards = doc.select("#dle-content .movie_item")
+        val collected = mutableListOf<Episode>()
 
         if (episodeCards.any { it.selectFirst("a")?.attr("href")?.contains("-seriya") == true }) {
+            var epCounter = 1
             episodeCards.forEach { card ->
                 val a = card.selectFirst("a") ?: return@forEach
-                val epUrl = a.attr("href").takeIf { it.isNotBlank() } ?: return@forEach
+                val epUrl = a.attr("href").takeIf { it.isNotBlank() }?.let { fixUrl(it) } ?: return@forEach
                 if (parseSeasonNumber(epUrl) > 0 && !epUrl.contains("-seriya")) return@forEach
 
-                val epNum = parseEpisodeNumber(epUrl, into.count { it.season == seasonNum } + 1)
+                val epNum = parseEpisodeNumber(epUrl, epCounter)
+                if (epNum == epCounter) epCounter++
                 val rawName = cleanTitle(
                     a.selectFirst(".descr.nazva")?.text()?.trim()
                         ?: a.selectFirst(".title, h2")?.text()?.trim()
@@ -230,7 +285,7 @@ class SimpsonsUATvProvider : MainAPI() {
                 )
                 val epDesc = a.selectFirst(".descr:not(.nazva)")?.text()?.trim()
                 val epPoster = extractImageUrl(card)
-                into.add(newEpisode(epUrl) {
+                collected.add(newEpisode(epUrl) {
                     this.name        = "[$sectionLabel] $rawName"
                     this.season      = seasonNum
                     this.episode     = epNum
@@ -238,56 +293,72 @@ class SimpsonsUATvProvider : MainAPI() {
                     this.posterUrl   = convertToLandscapeProxy(epPoster)
                 })
             }
-        } else {
-            data class SectItem(val href: String, val cardPoster: String?)
-            val sectItems = doc.select("#dle-content .movie_item a")
-                .mapNotNull { a ->
-                    val href = a.attr("href").takeIf { isValidContentUrl(it) }
-                        ?: return@mapNotNull null
-                    val cardPoster = extractImageUrl(a.parent())
-                    SectItem(href, cardPoster)
-                }
-                .distinctBy { it.href }
+            return collected
+        }
 
-            val htmlItems = sectItems.filter { it.href.endsWith(".html") }
-            val subSectionItems = sectItems.filter { !it.href.endsWith(".html") }
-
-            if (htmlItems.isNotEmpty()) {
-                val sectEpisodes = coroutineScope {
-                    htmlItems.map { item ->
-                        async {
-                            try {
-                                val itemDoc = app.get(item.href, headers = headers()).document
-                                val rawName = cleanTitle(
-                                    itemDoc.selectFirst(".poster h2, h1")?.text()?.trim()
-                                        ?: urlSlug(item.href).replace("-", " ")
-                                )
-                                val itemPoster = item.cardPoster
-                                    ?: itemDoc.selectFirst(".poster img, div.story img")?.let { extractImageUrl(it.parent()) }
-                                val itemDesc = itemDoc.selectFirst(".fullstory, .sez-opys")?.text()?.trim()
-                                newEpisode(item.href) {
-                                    this.name        = "[$sectionLabel] $rawName"
-                                    this.season      = seasonNum
-                                    this.description = itemDesc
-                                    this.posterUrl   = convertToLandscapeProxy(itemPoster)
-                                }
-                            } catch (e: Exception) {
-                                null
-                            }
-                        }
-                    }.awaitAll().filterNotNull()
-                }
-                sectEpisodes.forEach { ep ->
-                    ep.episode = into.count { it.season == seasonNum } + 1
-                    into.add(ep)
-                }
+        data class SectItem(val href: String, val cardPoster: String?)
+        val sectItems = doc.select("#dle-content .movie_item a")
+            .mapNotNull { a ->
+                val href = a.attr("href").takeIf { isValidContentUrl(it) }?.let { fixUrl(it) }
+                    ?: return@mapNotNull null
+                val cardPoster = extractImageUrl(a.parent())
+                SectItem(href, cardPoster)
             }
+            .distinctBy { it.href }
 
-            subSectionItems.forEach { item ->
-                val subLabel = sectionTitle(item.href)
-                collectFromSpecialSection(item.href, subLabel, seasonNum, into)
+        val htmlItems = sectItems.filter { it.href.endsWith(".html") }
+        val subSectionItems = sectItems.filter { !it.href.endsWith(".html") }
+
+        if (htmlItems.isNotEmpty()) {
+            val sectEpisodes = coroutineScope {
+                htmlItems.map { item ->
+                    async {
+                        try {
+                            val itemDoc = semaphore.withPermit {
+                                app.get(item.href, headers = headers()).document
+                            }
+                            val rawName = cleanTitle(
+                                itemDoc.selectFirst(".poster h2, h1")?.text()?.trim()
+                                    ?: urlSlug(item.href).replace("-", " ")
+                            )
+                            val itemPoster = item.cardPoster
+                                ?: itemDoc.selectFirst(".poster img, div.story img")?.let { extractImageUrl(it.parent()) }
+                            val itemDesc = itemDoc.selectFirst(".fullstory, .sez-opys")?.text()?.trim()
+                            newEpisode(item.href) {
+                                this.name        = "[$sectionLabel] $rawName"
+                                this.season      = seasonNum
+                                this.description = itemDesc
+                                this.posterUrl   = convertToLandscapeProxy(itemPoster)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            collected.addAll(sectEpisodes)
+        }
+
+        if (subSectionItems.isNotEmpty() && depth < 2) {
+            val subEpisodes = coroutineScope {
+                subSectionItems.map { item ->
+                    async {
+                        val subLabel = sectionTitle(item.href)
+                        collectFromSpecialSection(item.href, subLabel, seasonNum, visited, depth + 1, semaphore)
+                    }
+                }.awaitAll().flatten()
+            }
+            collected.addAll(subEpisodes)
+        }
+
+        collected.forEachIndexed { idx, ep ->
+            if (ep.episode == null) {
+                ep.episode = idx + 1
             }
         }
+        return collected
     }
 
     override suspend fun load(url: String): LoadResponse {
@@ -347,7 +418,7 @@ class SimpsonsUATvProvider : MainAPI() {
         data class SubItem(val href: String, val cardPoster: String?)
         val subItems = document.select("#dle-content .movie_item a")
             .mapNotNull { a ->
-                val href = a.attr("href").takeIf { isValidContentUrl(it) }
+                val href = a.attr("href").takeIf { isValidContentUrl(it) }?.let { fixUrl(it) }
                     ?: return@mapNotNull null
                 val cardPoster = extractImageUrl(a.parent())
                 SubItem(href, cardPoster)
@@ -360,18 +431,37 @@ class SimpsonsUATvProvider : MainAPI() {
                 .filter { parseSeasonNumber(it.href) > 0 }
                 .sortedBy { parseSeasonNumber(it.href) }
 
-            val seasonEpisodes = coroutineScope {
-                seasonItems.map { item ->
+            val directMovies = subItems.filter {
+                it.href.endsWith(".html") && parseSeasonNumber(it.href) < 0
+            }
+            val movieSeasonNum = if (directMovies.isNotEmpty()) specialSeasonCounter++ else -1
+
+            val specialItems = subItems.filter { item ->
+                val slug = urlSlug(item.href)
+                if (seasonItems.isNotEmpty() && slug == "dobirky") return@filter false
+                specialSlugs.contains(slug) ||
+                    (parseSeasonNumber(item.href) < 0 && !item.href.endsWith(".html"))
+            }
+            val specialWithSeasons = specialItems.map { item -> item to specialSeasonCounter++ }
+
+            val semaphore = Semaphore(4)
+            val visited = Collections.synchronizedSet(mutableSetOf(fixUrl(url)))
+
+            coroutineScope {
+                val seasonDeferreds = seasonItems.map { item ->
                     async {
                         val seasonNum = parseSeasonNumber(item.href)
                         val eps = mutableListOf<Episode>()
                         try {
-                            val seasonDoc = app.get(item.href, headers = headers()).document
+                            val seasonDoc = semaphore.withPermit {
+                                app.get(item.href, headers = headers()).document
+                            }
                             val cards = seasonDoc.select("#dle-content .movie_item")
                             var epCounter = 1
                             cards.forEach { card ->
                                 val a = card.selectFirst("a") ?: return@forEach
-                                val epUrl = a.attr("href").takeIf { it.isNotBlank() } ?: return@forEach
+                                val epUrl = a.attr("href").takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+                                    ?: return@forEach
                                 if (parseSeasonNumber(epUrl) > 0 && !epUrl.contains("-seriya")) return@forEach
 
                                 val epNum = parseEpisodeNumber(epUrl, epCounter)
@@ -393,60 +483,67 @@ class SimpsonsUATvProvider : MainAPI() {
                                     this.posterUrl   = convertToLandscapeProxy(epPoster)
                                 })
                             }
-                        } catch (e: Exception) { }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) { }
                         seasonNum to eps
                     }
-                }.awaitAll()
-            }
-            seasonEpisodes.sortedBy { it.first }.forEach { (_, eps) ->
-                episodes.addAll(eps)
-            }
+                }
 
-            val directMovies = subItems.filter {
-                it.href.endsWith(".html") && parseSeasonNumber(it.href) < 0
-            }
-            if (directMovies.isNotEmpty()) {
-                val movieSeasonNum = specialSeasonCounter++
-                val movieEpisodes = coroutineScope {
-                    directMovies.map { item ->
-                        async {
-                            try {
-                                val movieDoc = app.get(item.href, headers = headers()).document
-                                val movieTitle = cleanTitle(
-                                    movieDoc.selectFirst(".poster h2, h1")?.text()?.trim()
-                                        ?: urlSlug(item.href).replace("-", " ")
-                                )
-                                val moviePoster = item.cardPoster
-                                    ?: movieDoc.selectFirst(".poster img, div.story img")?.let { extractImageUrl(it.parent()) }
-                                val movieDesc = movieDoc.selectFirst(".fullstory, .sez-opys")?.text()?.trim()
-                                newEpisode(item.href) {
-                                    this.name        = movieTitle
-                                    this.season      = movieSeasonNum
-                                    this.description = movieDesc
-                                    this.posterUrl   = convertToLandscapeProxy(moviePoster)
-                                }
-                            } catch (e: Exception) {
-                                null
+                val movieDeferreds = directMovies.map { item ->
+                    async {
+                        try {
+                            val movieDoc = semaphore.withPermit {
+                                app.get(item.href, headers = headers()).document
                             }
+                            val movieTitle = cleanTitle(
+                                movieDoc.selectFirst(".poster h2, h1")?.text()?.trim()
+                                    ?: urlSlug(item.href).replace("-", " ")
+                            )
+                            val moviePoster = item.cardPoster
+                                ?: movieDoc.selectFirst(".poster img, div.story img")?.let { extractImageUrl(it.parent()) }
+                            val movieDesc = movieDoc.selectFirst(".fullstory, .sez-opys")?.text()?.trim()
+                            newEpisode(item.href) {
+                                this.name        = movieTitle
+                                this.season      = movieSeasonNum
+                                this.description = movieDesc
+                                this.posterUrl   = convertToLandscapeProxy(moviePoster)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
                         }
-                    }.awaitAll().filterNotNull()
+                    }
                 }
-                movieEpisodes.forEachIndexed { idx, ep ->
-                    ep.episode = idx + 1
-                    episodes.add(ep)
+
+                val specialDeferreds = specialWithSeasons.map { (item, sectSeasonNum) ->
+                    async {
+                        val sectLabel = sectionTitle(item.href)
+                        sectSeasonNum to collectFromSpecialSection(
+                            sectionUrl = item.href,
+                            sectionLabel = sectLabel,
+                            seasonNum = sectSeasonNum,
+                            visited = visited,
+                            semaphore = semaphore,
+                        )
+                    }
                 }
-            }
 
-            val specialItems = subItems.filter { item ->
-                val slug = urlSlug(item.href)
-                specialSlugs.contains(slug) ||
-                    (parseSeasonNumber(item.href) < 0 && !item.href.endsWith(".html"))
-            }
+                seasonDeferreds.awaitAll()
+                    .sortedBy { it.first }
+                    .forEach { (_, eps) -> episodes.addAll(eps) }
 
-            specialItems.forEach { item ->
-                val sectLabel = sectionTitle(item.href)
-                val sectSeasonNum = specialSeasonCounter++
-                collectFromSpecialSection(item.href, sectLabel, sectSeasonNum, episodes)
+                movieDeferreds.awaitAll()
+                    .filterNotNull()
+                    .forEachIndexed { idx, ep ->
+                        ep.episode = idx + 1
+                        episodes.add(ep)
+                    }
+
+                specialDeferreds.awaitAll()
+                    .sortedBy { it.first }
+                    .forEach { (_, eps) -> episodes.addAll(eps) }
             }
         }
 
@@ -468,12 +565,14 @@ class SimpsonsUATvProvider : MainAPI() {
 
     // https://codeberg.org/CakesTwix/cloudstream-extensions-uk/commit/9636555500beebc453b0facec91a73c16f083665
     // Tortuga XOR декодер (алгоритм з tor.core.min.js: сіль = перший байт, далі XOR з (salt + 7*i + 13) % 256)
+    @OptIn(ExperimentalEncodingApi::class)
     private fun tortugaDecode(encoded: String): String? {
-        if (encoded.isBlank()) return null
+        val clean = encoded.trim().replace(Regex("\\s"), "").trimEnd('=')
+        if (clean.isBlank()) return null
         return try {
-            val clean = encoded.trimEnd('=')
-            val decoded = android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
-            if (decoded.isEmpty()) return null
+            val padded = clean + "=".repeat((4 - clean.length % 4) % 4)
+            val decoded = Base64.decode(padded)
+            if (decoded.size < 2) return null
             val salt = decoded[0].toInt() and 0xFF
             val result = ByteArray(decoded.size - 1)
             for (i in 1 until decoded.size) {
@@ -481,7 +580,7 @@ class SimpsonsUATvProvider : MainAPI() {
                 result[i - 1] = ((decoded[i].toInt() and 0xFF) xor key).toByte()
             }
             String(result, Charsets.UTF_8).takeIf { it.contains("http") || it.contains(".m3u8") }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }

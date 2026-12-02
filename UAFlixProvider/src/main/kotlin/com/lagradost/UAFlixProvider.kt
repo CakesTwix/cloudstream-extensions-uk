@@ -33,6 +33,7 @@ import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.models.PlayerJson
 import com.lagradost.nicehttp.Session
+import kotlinx.coroutines.CancellationException
 import okhttp3.FormBody
 import org.jsoup.nodes.Element
 import java.net.URI
@@ -195,12 +196,13 @@ class UAFlixProvider : MainAPI() {
 
         // Parse episodes
         val episodes = mutableListOf<Episode>()
-        val playerUrl = document.select(".video-box iframe").attr("src")
-        if(playerUrl.isNullOrBlank()){ // Need parse episode list from site
-            val pagination = if (document.select(".pagination li").size == 0) 1 else document.select(".pagination li").size
-            for(i in 1..pagination){
+        val playerTabs = extractUAFlixPlayerTabs(document)
+        val playerUrl = playerTabs.firstOrNull()?.url.orEmpty()
+        if (playerUrl.isBlank()) { // Need parse episode list from site
+            val pagination = extractUAFlixMaxPage(document)
+            for (i in 1..pagination) {
                 var episodesList = document
-                if(i != 1){
+                if (i != 1) {
                     episodesList = app.get("$url?page=$i").document
                 }
 
@@ -217,16 +219,18 @@ class UAFlixProvider : MainAPI() {
                     )
                 }
             }
-
         } else { // Player in site
             val playerRes = app.get(playerUrl, referer = "https://uafix.net")
             val playerRawJson = extractUAFlixFile(playerRes.document.select("script").html())
                 ?: extractUAFlixFile(playerRes.text)
                 ?: ""
 
-            tryParseJson<List<PlayerJson>>(playerRawJson)?.map { dubs -> // Dubs
-                for(season in dubs.folder){                              // Seasons
-                    for(episode in season.folder){                       // Episodes
+            val seenKeys = mutableSetOf<Pair<String, String>>()
+            tryParseJson<List<PlayerJson>>(playerRawJson)?.forEach { dubs -> // Dubs
+                for (season in dubs.folder) {                              // Seasons
+                    for (episode in season.folder) {                       // Episodes
+                        val key = season.title.trim() to episode.title.trim()
+                        if (!seenKeys.add(key)) continue
                         val (seasonNumber, episodeNumber) =
                             parseEpisodeNumbers(season.title, episode.title)
                         episodes.add(
@@ -255,7 +259,10 @@ class UAFlixProvider : MainAPI() {
                 this.tags = tags
                 this.contentRating = contentRating
                 this.score = Score.from10(rating)
-                addEpisodes(DubStatus.Dubbed, episodes.sortedBy { it.episode })
+                addEpisodes(
+                    DubStatus.Dubbed,
+                    episodes.sortedWith(compareBy({ it.season ?: Int.MAX_VALUE }, { it.episode ?: Int.MAX_VALUE }))
+                )
                 addActors(actors)
                 trailer?.let { addTrailer(it) }
             }
@@ -264,7 +271,7 @@ class UAFlixProvider : MainAPI() {
             if (isComingSoon) response.comingSoon = true
             response
         } else { // Parse as Movie.
-            val isComingSoon = comingSoonMarker || playerUrl.isBlank()
+            val isComingSoon = comingSoonMarker || playerTabs.isEmpty()
             newMovieLoadResponse(title, url, tvType, url) {
                 this.posterUrl = poster
                 this.name = title
@@ -288,68 +295,86 @@ class UAFlixProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val dataList = data.split(", ")
-
-        if (dataList.size == 1) {
-            var playerUrl = app.get(data).document.select(".video-box iframe").attr("src")
-            if (playerUrl.isBlank()) return false
-            if (playerUrl.startsWith("//")) {
-                playerUrl = "https:$playerUrl"
-            }
-
-            if (playerUrl.contains("/vod/")) {
-                val playerRes = app.get(
-                    playerUrl,
-                    headers = mapOf("Referer" to "https://uafix.net/")
-                )
-                val playerScript = playerRes.document.select("script").html()
-                val playerRawJson = extractUAFlixFile(playerScript)
-                    ?: extractUAFlixFile(playerRes.text)
-                    ?: ""
-                val subtitleString = extractUAFlixSubtitleString(playerScript)
-                    ?: extractUAFlixSubtitleString(playerRes.text)
-                    ?: ""
-                val currentReferer = uaFlixPlayerReferer(playerUrl)
-
-                emitUaFlixStreamLinks(
-                    source = name,
-                    name = name,
-                    streamUrl = playerRawJson,
-                    referer = currentReferer,
-                    callback = callback
-                )
-
-                parseUAFlixSubtitle(subtitleString)?.let { subtitle ->
-                    subtitleCallback.invoke(newSubtitleFile(subtitle.language, subtitle.url))
-                }
-                return true
-            }
-
-            val playerRes = app.get(playerUrl, referer = "https://uafix.net")
-            val playerRawJson = extractUAFlixFile(playerRes.document.select("script").html())
-                ?: extractUAFlixFile(playerRes.text)
-                ?: ""
-            val currentReferer = uaFlixPlayerReferer(playerUrl)
-            tryParseJson<List<PlayerJson>>(playerRawJson)?.forEach { dubs ->
-                for (season in dubs.folder) {
-                    val episode = season.folder.firstOrNull() ?: continue
-                    if (episode.file.isBlank()) continue
-
-                    emitUaFlixStreamLinks(
-                        source = this.name,
-                        name = dubs.title,
-                        streamUrl = episode.file,
-                        referer = currentReferer,
-                        callback = callback
-                    )
-                    parseUAFlixSubtitle(episode.subtitle)?.let { subtitle ->
-                        subtitleCallback.invoke(newSubtitleFile(subtitle.language, subtitle.url))
-                    }
-                }
-            }
-            return true
+        var foundLinks = false
+        val wrappedCallback: (ExtractorLink) -> Unit = { link ->
+            foundLinks = true
+            callback(link)
         }
 
-        val playerUrl = dataList[2]
+        if (dataList.size == 1) {
+            val playerTabs = extractUAFlixPlayerTabs(app.get(data).document)
+            if (playerTabs.isEmpty()) return false
+
+            playerTabs.forEach { tab ->
+                try {
+                    val tabName = if (tab.label.isBlank()) name else "$name - ${tab.label}"
+                    val currentReferer = uaFlixPlayerReferer(tab.url)
+                    if (tab.url.contains("/vod/")) {
+                        val playerRes = app.get(
+                            tab.url,
+                            headers = mapOf("Referer" to "https://uafix.net/")
+                        )
+                        val playerScript = playerRes.document.select("script").html()
+                        val playerRawJson = extractUAFlixFile(playerScript)
+                            ?: extractUAFlixFile(playerRes.text)
+                            ?: ""
+                        val subtitleString = extractUAFlixSubtitleString(playerScript)
+                            ?: extractUAFlixSubtitleString(playerRes.text)
+                            ?: ""
+
+                        if (playerRawJson.isNotBlank()) {
+                            emitUaFlixStreamLinks(
+                                source = name,
+                                name = tabName,
+                                streamUrl = playerRawJson,
+                                referer = currentReferer,
+                                callback = wrappedCallback
+                            )
+                        }
+
+                        parseUAFlixSubtitles(subtitleString).forEach { subtitle ->
+                            subtitleCallback.invoke(newSubtitleFile(subtitle.language, subtitle.url))
+                        }
+                    } else {
+                        val playerRes = app.get(tab.url, referer = "https://uafix.net")
+                        val playerRawJson = extractUAFlixFile(playerRes.document.select("script").html())
+                            ?: extractUAFlixFile(playerRes.text)
+                            ?: ""
+                        tryParseJson<List<PlayerJson>>(playerRawJson)?.forEach { dubs ->
+                            for (season in dubs.folder) {
+                                val episode = season.folder.firstOrNull() ?: continue
+                                if (episode.file.isBlank()) continue
+
+                                val dubName = if (tab.label.isBlank()) {
+                                    dubs.title
+                                } else {
+                                    "${dubs.title} (${tab.label})"
+                                }
+                                emitUaFlixStreamLinks(
+                                    source = this.name,
+                                    name = dubName,
+                                    streamUrl = episode.file,
+                                    referer = currentReferer,
+                                    callback = wrappedCallback
+                                )
+                                parseUAFlixSubtitles(episode.subtitle).forEach { subtitle ->
+                                    subtitleCallback.invoke(newSubtitleFile(subtitle.language, subtitle.url))
+                                }
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+            return foundLinks
+        }
+
+        if (dataList.size < 3) return false
+        val targetSeason = dataList[0].trim()
+        val targetEpisode = dataList[1].trim()
+        val playerUrl = dataList[2].trim()
         val playerRes = app.get(playerUrl, referer = "https://uafix.net")
         val playerRawJson = extractUAFlixFile(playerRes.document.select("script").html())
             ?: extractUAFlixFile(playerRes.text)
@@ -357,24 +382,25 @@ class UAFlixProvider : MainAPI() {
         val currentReferer = uaFlixPlayerReferer(playerUrl)
         tryParseJson<List<PlayerJson>>(playerRawJson)?.forEach { dubs ->
             for (season in dubs.folder) {
-                if (season.title != dataList[0]) continue
+                if (season.title.trim() != targetSeason) continue
                 for (episode in season.folder) {
-                    if (episode.title != dataList[1]) continue
+                    if (episode.title.trim() != targetEpisode) continue
+                    if (episode.file.isBlank()) continue
 
                     emitUaFlixStreamLinks(
                         source = this.name,
                         name = dubs.title,
                         streamUrl = episode.file,
                         referer = currentReferer,
-                        callback = callback
+                        callback = wrappedCallback
                     )
-                    parseUAFlixSubtitle(episode.subtitle)?.let { subtitle ->
+                    parseUAFlixSubtitles(episode.subtitle).forEach { subtitle ->
                         subtitleCallback.invoke(newSubtitleFile(subtitle.language, subtitle.url))
                     }
                 }
             }
         }
-        return true
+        return foundLinks
     }
 
     private fun extractIntsFromString(string: String): List<MatchResult> {
@@ -390,11 +416,14 @@ internal fun uaFlixPlayerReferer(playerUrl: String): String {
     }
     val scheme = uri.scheme ?: return "https://tortuga.wtf/"
     val host = uri.host ?: return "https://tortuga.wtf/"
-    val isZetvideoPlayer =
-        (scheme.equals("http", ignoreCase = true) || scheme.equals("https", ignoreCase = true)) &&
-            host.equals("zetvideo.net", ignoreCase = true) &&
-            uri.rawUserInfo == null
-    return if (isZetvideoPlayer) playerUrl else "https://tortuga.wtf/"
+    val validHttp = (scheme.equals("http", ignoreCase = true) || scheme.equals("https", ignoreCase = true)) &&
+        uri.rawUserInfo == null
+    if (!validHttp) return "https://tortuga.wtf/"
+    return when {
+        host.equals("zetvideo.net", ignoreCase = true) -> playerUrl
+        host.equals("ashdi.vip", ignoreCase = true) -> "https://ashdi.vip/"
+        else -> "https://tortuga.wtf/"
+    }
 }
 
 internal fun parseEpisodeNumbers(seasonTitle: String, episodeTitle: String): Pair<Int?, Int?> {

@@ -20,8 +20,10 @@ import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.M3u8Helper
+import kotlinx.coroutines.CancellationException
 import org.jsoup.nodes.Element
 
 class DoramyWorldProvider : MainAPI() {
@@ -60,9 +62,6 @@ class DoramyWorldProvider : MainAPI() {
     // Regex: serial playlist  ->  file:'[ ... json ... ]'
     private val serialPlaylistRegex =
         Regex("""file:'(\[.*])'""", RegexOption.DOT_MATCHES_ALL)
-
-    // Regex: any direct .m3u8 link (used for /vod/ films)
-    private val m3u8Regex = Regex("""(https?://[^'"]+\.m3u8[^'"]*)""")
 
     override suspend fun getMainPage(
         page: Int,
@@ -117,23 +116,38 @@ class DoramyWorldProvider : MainAPI() {
         val isMovie = url.contains("/film/")
         val iframe = document.selectFirst("iframe[src*=ashdi]")?.attr("src")
 
-        // ---- Movie (ashdi /vod/) ----
+        // ---- Movie (player-voice-btn / ashdi /vod/) ----
         if (isMovie) {
-            val streamUrl = iframe?.let { extractMovieStream(it) } ?: ""
-            return newMovieLoadResponse(title, url, TvType.Movie, streamUrl) {
+            val sources = parseDoramyMovieSources(document)
+            val movieData = if (sources.isNotEmpty()) Gson().toJson(sources) else ""
+            return newMovieLoadResponse(title, url, TvType.Movie, movieData) {
                 this.posterUrl = poster
                 this.year = year
                 this.plot = description
                 this.tags = tags
                 this.recommendations = recommendations
+                this.comingSoon = sources.isEmpty()
             }
         }
 
-        // ---- Series (ashdi /serial/) ----
+        // ---- Series (HTML player-episodes or fallback ashdi /serial/) ----
         val subEpisodes = mutableListOf<Episode>()
         val dubEpisodes = mutableListOf<Episode>()
 
-        if (iframe != null && iframe.contains("/serial/")) {
+        val parsedEpisodes = parseDoramyEpisodeButtons(document)
+        if (parsedEpisodes.isNotEmpty()) {
+            val gson = Gson()
+            parsedEpisodes.forEach { ep ->
+                val epData = gson.toJson(ep.sources)
+                val episode = newEpisode(epData) {
+                    this.name = ep.name
+                    this.season = ep.season
+                    this.episode = ep.episode
+                    this.data = epData
+                }
+                if (ep.isSub) subEpisodes.add(episode) else dubEpisodes.add(episode)
+            }
+        } else if (iframe != null && iframe.contains("/serial/")) {
             val ashdiHtml = app.get(iframe, referer = "$mainUrl/").text
             val json = serialPlaylistRegex.find(ashdiHtml)?.groupValues?.get(1)
             if (json != null) {
@@ -162,7 +176,7 @@ class DoramyWorldProvider : MainAPI() {
             }
         }
 
-        return newAnimeLoadResponse(title, url, TvType.AsianDrama) {
+        val response = newAnimeLoadResponse(title, url, TvType.AsianDrama) {
             this.posterUrl = poster
             this.year = year
             this.plot = description
@@ -171,15 +185,12 @@ class DoramyWorldProvider : MainAPI() {
             this.addEpisodes(DubStatus.Dubbed, dubEpisodes)
             this.addEpisodes(DubStatus.Subbed, subEpisodes)
         }
+        if (dubEpisodes.isEmpty() && subEpisodes.isEmpty()) {
+            response.comingSoon = true
+        }
+        return response
     }
 
-    // Films: fetch the ashdi /vod/ page and pull the single .m3u8
-    private suspend fun extractMovieStream(iframeUrl: String): String? {
-        val html = app.get(iframeUrl, referer = "$mainUrl/").text
-        return m3u8Regex.find(html)?.groupValues?.get(1)
-    }
-
-    // data is always a direct .m3u8 (episode.file or movie stream)
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -187,12 +198,56 @@ class DoramyWorldProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         if (data.isBlank()) return false
+
+        var found = false
+        val emit: (ExtractorLink) -> Unit = { link ->
+            found = true
+            callback(link)
+        }
+
+        if (data.trimStart().startsWith("[")) {
+            val sources = runCatching {
+                Gson().fromJson(data, Array<DoramySource>::class.java)?.toList()
+            }.getOrNull().orEmpty()
+
+            sources.forEach { source ->
+                try {
+                    val label = source.label.ifBlank { name }
+                    if (source.url.contains(".m3u8", ignoreCase = true)) {
+                        M3u8Helper.generateM3u8(
+                            source = label,
+                            streamUrl = source.url,
+                            referer = ashdiReferer
+                        ).forEach(emit)
+                    } else {
+                        val html = app.get(source.url, referer = "$mainUrl/").text
+                        val media = extractDoramyAshdiMedia(html)
+                        if (!media.streamUrl.isNullOrBlank()) {
+                            M3u8Helper.generateM3u8(
+                                source = label,
+                                streamUrl = media.streamUrl,
+                                referer = ashdiReferer
+                            ).forEach(emit)
+                        }
+                        media.subtitles.forEach { (subLang, subUrl) ->
+                            subtitleCallback(newSubtitleFile(subLang, subUrl))
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+            return found
+        }
+
+        // Fallback: пряме .m3u8 посилання зі старого формату /serial/
         M3u8Helper.generateM3u8(
             source = name,
             streamUrl = data,
             referer = ashdiReferer
-        ).forEach(callback)
-        return true
+        ).forEach(emit)
+        return found
     }
 
     // Recursive node: a group, a season, or an episode.
