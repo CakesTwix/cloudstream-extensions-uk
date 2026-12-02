@@ -3,12 +3,13 @@ package com.lagradost
 import com.fasterxml.jackson.databind.json.JsonMapper
 import com.fasterxml.jackson.module.kotlin.KotlinModule
 import com.fasterxml.jackson.module.kotlin.readValue
-import com.lagradost.api.Log.d
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.M3u8Helper
+import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.model.EpisodeSource
 import com.lagradost.model.MovieItem
@@ -16,6 +17,7 @@ import com.lagradost.model.MovieResponse
 import com.lagradost.model.NuxtResolver
 import com.lagradost.model.PageData
 import com.lagradost.model.SeriesData
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -326,52 +328,74 @@ class KinostrainProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-//        d("DEBUG loadLinks", "Data: $data")
+        var foundLinks = false
+        val wrappedCallback: (ExtractorLink) -> Unit = { link ->
+            foundLinks = true
+            callback(link)
+        }
 
         if (data.startsWith("[")) {
             val sources = mapper.readValue<List<EpisodeSource>>(data)
             for (source in sources) {
-                if (source.link.contains("ashdi.vip")) {
-                    val response = app.get(source.link, referer = mainUrl).text
-                    val file =
-                        Regex("file\\s*:\\s*['\"](.*?)['\"]").find(response)?.groupValues?.get(1)
-                    val subtitle =
-                        Regex("subtitle\\s*:\\s*['\"](.*?)['\"]").find(response)?.groupValues?.get(1)
+                try {
+                    when {
+                        source.link.contains("ashdi.vip", ignoreCase = true) ||
+                            source.link.contains("tortuga.tw", ignoreCase = true) -> {
+                            val response = app.get(source.link, referer = "$mainUrl/").text
+                            val streamUrl = extractKinostrainPlayerFile(response)
+                            if (!streamUrl.isNullOrBlank()) {
+                                M3u8Helper.generateM3u8(
+                                    source = source.name,
+                                    streamUrl = streamUrl,
+                                    referer = source.link
+                                ).forEach(wrappedCallback)
+                            }
+                            extractKinostrainPlayerSubtitles(response).forEach { (subName, subUrl) ->
+                                subtitleCallback.invoke(newSubtitleFile(subName, subUrl))
+                            }
+                        }
 
-                    if (file != null) {
-                        M3u8Helper.generateM3u8(
-                            source = source.name,
-                            streamUrl = file,
-                            referer = source.link
-                        ).forEach(callback)
-                    }
+                        source.link.contains("datavex.ws", ignoreCase = true) ||
+                            source.link.contains("ortified.ws", ignoreCase = true) -> {
+                            val response = app.get(source.link, referer = "$mainUrl/").text
+                            val hlsUrl = extractKinostrainDatavexHls(response)
+                            if (!hlsUrl.isNullOrBlank()) {
+                                // interkh.com master playlists мають окремі AUDIO-доріжки; передаємо master напряму
+                                wrappedCallback(
+                                    newExtractorLink(
+                                        source.name,
+                                        source.name,
+                                        hlsUrl,
+                                        ExtractorLinkType.M3U8,
+                                    ) {
+                                        this.referer = if (source.link.contains("ortified.ws", ignoreCase = true)) {
+                                            "https://api.ortified.ws/"
+                                        } else {
+                                            "https://api.datavex.ws/"
+                                        }
+                                    }
+                                )
+                            }
+                        }
 
-                    subtitle?.split(",")?.forEachIndexed { index, sub ->
-                        val subName =
-                            sub.substringAfter("[").substringBefore("]", "sub$index")
-                        val subUrl = sub.substringAfter("]")
-                        if (subUrl.isNotBlank()) {
-                            d("DEBUG loadLinks", "subUrl: $subUrl subName: $subName")
-                            subtitleCallback.invoke(SubtitleFile(subName, subUrl))
+                        source.link.contains(".m3u8", ignoreCase = true) -> {
+                            M3u8Helper.generateM3u8(
+                                source = source.name,
+                                streamUrl = source.link,
+                                referer = "$mainUrl/"
+                            ).forEach(wrappedCallback)
+                        }
+
+                        else -> {
+                            loadExtractor(source.link, "$mainUrl/", subtitleCallback, wrappedCallback)
                         }
                     }
-                } else if (source.link.contains(".m3u8")) {
-                    M3u8Helper.generateM3u8(
-                        source = source.name,
-                        streamUrl = source.link,
-                        referer = mainUrl
-                    ).forEach(callback)
-                } else {
-                    callback(
-                        newExtractorLink(
-                            source.name,
-                            source.name,
-                            source.link,
-                        )
-                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
                 }
             }
-            return true
+            return foundLinks
         }
 
         // Legacy handling
@@ -384,12 +408,12 @@ class KinostrainProvider : MainAPI() {
                     M3u8Helper.generateM3u8(
                         source = dubName,
                         streamUrl = savedM3uUrl,
-                        referer = mainUrl
-                    ).forEach(callback)
+                        referer = "$mainUrl/"
+                    ).forEach(wrappedCallback)
                 }
             }
         }
-        return true
+        return foundLinks
     }
 
 
@@ -463,9 +487,8 @@ class KinostrainProvider : MainAPI() {
     }
 
     private fun Element.toSearchResponseWithPage(): MovieSearchResponse? {
-        val a = this.selectFirst("a") ?: return null
-        val title = a.text()
-        val url = fixUrl(a.attr("href"))
+        val (title, rawHref) = extractKinostrainCardTitleAndHref(this) ?: return null
+        val url = fixUrl(rawHref)
         val posterUrl = this.select("img").attr("src")
         return newMovieSearchResponse(title, url, TvType.Movie) { this.posterUrl = posterUrl }
     }
