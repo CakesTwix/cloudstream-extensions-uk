@@ -35,6 +35,52 @@ internal data class UAFlixSubtitle(
     val url: String,
 )
 
+internal data class UAFlixPlayerTab(
+    val label: String,
+    val url: String,
+)
+
+private fun normalizeUAFlixUrl(raw: String?): String? {
+    val clean = raw?.trim().orEmpty()
+    if (clean.isBlank()) return null
+    val url = if (clean.startsWith("//")) "https:$clean" else clean
+    return url.takeIf {
+        it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+    }
+}
+
+private fun isUAFlixYoutubeUrl(url: String): Boolean =
+    url.contains("youtube.com", ignoreCase = true) || url.contains("youtu.be", ignoreCase = true)
+
+internal fun extractUAFlixPlayerTabs(document: Document): List<UAFlixPlayerTab> {
+    val tabLabels = document.selectFirst(".tabs-sel")
+        ?.children()
+        ?.map { it.text().trim() }
+        .orEmpty()
+
+    val tabs = mutableListOf<UAFlixPlayerTab>()
+    document.select(".video-box").forEachIndexed { idx, box ->
+        val rawLabel = tabLabels.getOrNull(idx).orEmpty()
+        val label = if (rawLabel.equals("Дивитись онлайн", ignoreCase = true)) "" else rawLabel
+        box.select("iframe[src], iframe[data-src]").forEach { iframe ->
+            val rawSrc = iframe.attr("src").ifBlank { iframe.attr("data-src") }
+            val url = normalizeUAFlixUrl(rawSrc) ?: return@forEach
+            if (!isUAFlixYoutubeUrl(url)) {
+                tabs.add(UAFlixPlayerTab(label = label, url = url))
+            }
+        }
+    }
+    return tabs.distinctBy { it.url }
+}
+
+internal fun extractUAFlixMaxPage(document: Document): Int {
+    val pageNumbers = document.select(".pagination li a, .pagination li span").mapNotNull { el ->
+        el.text().trim().toIntOrNull()
+            ?: Regex("""[?&]page=(\d+)""").find(el.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
+    }
+    return pageNumbers.maxOrNull()?.coerceAtLeast(1) ?: 1
+}
+
 internal fun parseUAFlixSubtitle(raw: String?): UAFlixSubtitle? {
     val value = raw?.trim().orEmpty()
     if (!value.startsWith("[")) return null
@@ -50,6 +96,13 @@ internal fun parseUAFlixSubtitle(raw: String?): UAFlixSubtitle? {
         return null
     }
     return UAFlixSubtitle(language, url)
+}
+
+internal fun parseUAFlixSubtitles(raw: String?): List<UAFlixSubtitle> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return raw.split(",")
+        .mapNotNull(::parseUAFlixSubtitle)
+        .distinctBy { it.url }
 }
 
 internal fun isUAFlixComingSoon(document: Document): Boolean {
