@@ -1,6 +1,6 @@
 @file:Suppress("UnstableApiUsage")
 
-version = 4
+version = 5
 
 dependencies {
     implementation(libs.gson)

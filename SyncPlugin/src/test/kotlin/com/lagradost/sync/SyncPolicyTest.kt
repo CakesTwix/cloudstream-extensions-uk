@@ -715,6 +715,235 @@ class SyncPolicyTest {
     }
 
     @Test
+    fun `CLOUDSYNC prefix is excluded without hiding similarly named genuine keys`() {
+        val reservedKeys = listOf(
+            "CLOUDSYNC_BASELINE_V2_account_settings",
+            "cloudsync_baseline_accounts_v2",
+            "CLOUDSYNC_NEW_PLUGIN_STATE",
+            "CLOUDSYNC_CREDS",
+        )
+        reservedKeys.forEach { key ->
+            assertTrue(SyncBackup.isPluginOwnedKey(key))
+            assertNull(SyncBackup.classifyKey(key))
+        }
+
+        val genuineKeys = listOf("user_cloudsync_baseline", "X_CLOUDSYNC_PRIVATE", "cloudsync")
+        genuineKeys.forEach { key ->
+            assertFalse(SyncBackup.isPluginOwnedKey(key))
+            assertEquals(SyncCategory.SETTINGS, SyncBackup.classifyKey(key))
+        }
+
+        val vars = BackupVars(
+            bool = mapOf("CLOUDSYNC_bool" to true, "user_cloudsync_bool" to false),
+            int = mapOf("cloudsync_int" to 1, "user_cloudsync_int" to 2),
+            string = mapOf("CLOUDSYNC_string" to "private", "user_cloudsync_baseline" to "genuine"),
+            float = mapOf("CLOUDSYNC_float" to 1f, "user_cloudsync_float" to 2f),
+            long = mapOf("CLOUDSYNC_long" to 1L, "user_cloudsync_long" to 2L),
+            stringSet = mapOf("CLOUDSYNC_set" to setOf("private"), "user_cloudsync_set" to setOf("genuine")),
+        )
+        val source = BackupFile(vars, vars)
+        val sanitized = SyncBackup.withoutPluginOwnedKeys(source)
+        for (section in listOf(sanitized.datastore, sanitized.settings)) {
+            assertEquals(setOf("user_cloudsync_bool"), section.bool!!.keys)
+            assertEquals(setOf("user_cloudsync_int"), section.int!!.keys)
+            assertEquals(setOf("user_cloudsync_baseline"), section.string!!.keys)
+            assertEquals(setOf("user_cloudsync_float"), section.float!!.keys)
+            assertEquals(setOf("user_cloudsync_long"), section.long!!.keys)
+            assertEquals(setOf("user_cloudsync_set"), section.stringSet!!.keys)
+        }
+        assertTrue("CLOUDSYNC_string" in source.datastore.string.orEmpty())
+        assertTrue(SyncBackup.withoutPluginOwnedKeys(sanitized) === sanitized)
+        assertTrue(SyncBackup.withoutPluginOwnedKeys(SyncBackup.emptyBackupFile()).datastore.string!!.isEmpty())
+
+        val dirty = SyncDirtyTracker()
+        reservedKeys.forEach { SyncBackup.classifyKey(it)?.let(dirty::mark) }
+        assertTrue(dirty.snapshot().isEmpty())
+    }
+
+    @Test
+    fun `raw cloud hash is checked before reserved keys are removed`() {
+        val contaminated = dataBackup(mapOf(
+            "CLOUDSYNC_BASELINE_V2_legacy" to "private",
+            "search_history/real" to "genuine",
+        ))
+        val raw = contaminated.toJsonSorted()
+        val cleanHash = SyncBackup.computeHash(
+            SyncBackup.withoutPluginOwnedKeys(SyncCloudIntegrity.parse(raw, SyncBackup.computeHash(raw), "")
+                .getOrThrow()).toJsonSorted(),
+        )
+        assertNotEquals(SyncBackup.computeHash(raw), cleanHash)
+        assertTrue(SyncCloudIntegrity.parse(raw, SyncBackup.computeHash(raw), SyncBackup.computeHash(raw)).isSuccess)
+        assertTrue(SyncCloudIntegrity.parse(raw, cleanHash, cleanHash).isFailure)
+    }
+
+    @Test
+    fun `legacy reserved baseline keys cannot authorize an empty dynamic deletion`() {
+        val legacy = baseline(dataBackup(mapOf("CLOUDSYNC_BASELINE_V2_legacy" to "private")))
+        val filtered = SyncBaselinePolicy.withoutPluginOwnedKeys(legacy)
+        assertTrue(filtered.knownKeys.isEmpty())
+        assertTrue(filtered.valueHashes.isEmpty())
+
+        val empty = SyncBackup.emptyBackupFile()
+        val hash = SyncBackup.computeHash(empty.toJsonSorted())
+        val plan = SyncCategoryPlanner.plan(
+            snapshot(backup = true, restore = false), SyncCategory.SEARCH_HISTORY,
+            hash, hash, "", cloudExists = false, mergedKeys = emptySet(),
+            knownLocalKeys = filtered.knownKeys, localChanged = true,
+        )
+        assertFalse(plan.emptyDeletion)
+        assertFalse(plan.push)
+    }
+
+    @Test
+    fun `reserved cloud state is cleaned once then idle cycles use only manifest GET`() = runBlocking {
+        val category = SyncCategory.SEARCH_HISTORY
+        val original = typedBackup(
+            datastore = mapOf(
+                "CLOUDSYNC_BASELINE_V2_cloud" to "private datastore state",
+                "search_history/cloud-data" to "cloud data value",
+            ),
+            settings = mapOf(
+                "cloudsync_baseline_accounts_v2" to "private accounts state",
+                "search_history/cloud-settings" to "cloud settings value",
+            ),
+        )
+        val rawCloud = original.toJsonSorted()
+        val local = FakeRestorePreferences(
+            mutableMapOf(
+                "CLOUDSYNC_LOCAL_DATA" to "local private state",
+                "search_history/local-data" to "local data value",
+            ),
+            mutableMapOf(
+                "CLOUDSYNC_LOCAL_SETTINGS" to "local private settings",
+                "search_history/local-settings" to "local settings value",
+            ),
+        ) { true }
+        val transport = FakeCycleTransport(category, original)
+        val credentials = snapshot(backup = true, restore = true)
+
+        val first = runFakeCategoryCycle(credentials, local, baseline(SyncBackup.emptyBackupFile()), transport)
+        assertTrue(first.plan.restore)
+        assertTrue(first.plan.push)
+        assertTrue(first.pushResult!!.successful.containsKey(category))
+        assertEquals(SyncBackup.computeHash(rawCloud), transport.lastPutHeaders[SyncConditionalWritePolicy.BASE_HASH_HEADER])
+        assertEquals("local private state", local.data["CLOUDSYNC_LOCAL_DATA"])
+        assertEquals("local private settings", local.settings["CLOUDSYNC_LOCAL_SETTINGS"])
+        assertEquals(
+            setOf(
+                "search_history/local-data", "search_history/cloud-data",
+                "search_history/local-settings", "search_history/cloud-settings",
+            ),
+            SyncBackup.getBackupFileKeys(SyncBackup.parseBackupFile(transport.currentRaw).getOrThrow()),
+        )
+        assertTrue(SyncBackup.getBackupFileKeys(SyncBackup.parseBackupFile(transport.currentRaw).getOrThrow())
+            .none(SyncBackup::isPluginOwnedKey))
+
+        val second = runFakeCategoryCycle(credentials, local, first.baseline, transport)
+        assertFalse(second.plan.restore)
+        assertFalse(second.plan.push)
+        assertEquals(2, transport.manifestRequests)
+        assertEquals(1, transport.categoryRequests)
+        assertEquals(1, transport.putRequests)
+
+        val third = runFakeCategoryCycle(credentials, local, second.baseline, transport)
+        assertFalse(third.plan.restore)
+        assertFalse(third.plan.push)
+        assertEquals(3, transport.manifestRequests)
+        assertEquals(1, transport.categoryRequests)
+        assertEquals(1, transport.putRequests)
+
+        val settingsOriginal = typedBackup(
+            datastore = mapOf(
+                "CLOUDSYNC_SETTINGS_DATA" to "private datastore state",
+                "user_cloudsync_datastore" to "genuine datastore setting",
+            ),
+            settings = mapOf(
+                "cloudsync_settings_account" to "private settings state",
+                "app_setting_cloud" to "genuine app setting",
+            ),
+        )
+        val settingsRaw = settingsOriginal.toJsonSorted()
+        val settingsLocal = FakeRestorePreferences(
+            mutableMapOf(
+                "CLOUDSYNC_LOCAL_SETTINGS_DATA" to "preserve local service data",
+                "user_cloudsync_local" to "local datastore setting",
+            ),
+            mutableMapOf(
+                "CLOUDSYNC_LOCAL_SETTINGS" to "preserve local service settings",
+                "app_setting_local" to "local app setting",
+            ),
+        ) { true }
+        val settingsTransport = FakeCycleTransport(SyncCategory.SETTINGS, settingsOriginal)
+        val settingsFirst = runFakeCategoryCycle(
+            credentials, settingsLocal, baseline(SyncBackup.emptyBackupFile()), settingsTransport,
+        )
+        assertTrue(settingsFirst.plan.push)
+        assertTrue(settingsFirst.plan.restore)
+        assertEquals(
+            SyncBackup.computeHash(settingsRaw),
+            settingsTransport.lastPutHeaders[SyncConditionalWritePolicy.BASE_HASH_HEADER],
+        )
+        val cleanedSettings = SyncBackup.parseBackupFile(settingsTransport.currentRaw).getOrThrow()
+        assertEquals(
+            setOf("user_cloudsync_datastore", "app_setting_cloud", "user_cloudsync_local", "app_setting_local"),
+            SyncBackup.getBackupFileKeys(cleanedSettings),
+        )
+        assertTrue(SyncBackup.getBackupFileKeys(cleanedSettings).none(SyncBackup::isPluginOwnedKey))
+
+        val settingsSecond = runFakeCategoryCycle(
+            credentials, settingsLocal, settingsFirst.baseline, settingsTransport,
+        )
+        assertFalse(settingsSecond.plan.push)
+        assertFalse(settingsSecond.plan.restore)
+        assertEquals(2, settingsTransport.manifestRequests)
+        assertEquals(1, settingsTransport.categoryRequests)
+        assertEquals(1, settingsTransport.putRequests)
+    }
+
+    @Test
+    fun `restore-only ignores reserved cloud keys and preserves local reserved state`() = runBlocking {
+        val category = SyncCategory.SEARCH_HISTORY
+        val localState = typedBackup(
+            datastore = mapOf(
+                "CLOUDSYNC_LOCAL_DATA" to "keep local state",
+                "search_history/local" to "local genuine value",
+            ),
+            settings = mapOf("CLOUDSYNC_LOCAL_SETTINGS" to "keep local settings"),
+        )
+        val cloud = typedBackup(
+            datastore = mapOf(
+                "CLOUDSYNC_REMOTE_DATA" to "ignore cloud state",
+                "search_history/remote-data" to "remote genuine value",
+            ),
+            settings = mapOf(
+                "cloudsync_remote_settings" to "ignore remote state",
+                "search_history/remote-settings" to "remote settings value",
+            ),
+        )
+        val local = FakeRestorePreferences(
+            localState.datastore.string.orEmpty().mapValuesTo(mutableMapOf()) { it.value as Any },
+            localState.settings.string.orEmpty().mapValuesTo(mutableMapOf()) { it.value as Any },
+        ) { true }
+        val transport = FakeCycleTransport(category, cloud)
+        val result = runFakeCategoryCycle(
+            snapshot(backup = false, restore = true), local, baseline(localState), transport,
+        )
+
+        assertTrue(result.plan.restore)
+        assertFalse(result.plan.push)
+        assertEquals("keep local state", local.data["CLOUDSYNC_LOCAL_DATA"])
+        assertEquals("keep local settings", local.settings["CLOUDSYNC_LOCAL_SETTINGS"])
+        assertEquals("remote genuine value", local.data["search_history/remote-data"])
+        assertEquals("remote settings value", local.settings["search_history/remote-settings"])
+        assertFalse("CLOUDSYNC_REMOTE_DATA" in local.data)
+        assertFalse("cloudsync_remote_settings" in local.settings)
+        assertTrue(result.baseline.knownKeys.none(SyncBackup::isPluginOwnedKey))
+        assertEquals(1, transport.manifestRequests)
+        assertEquals(1, transport.categoryRequests)
+        assertEquals(0, transport.putRequests)
+    }
+
+    @Test
     fun `minimal and legacy put responses both expose the root timestamp`() {
         assertEquals(123L, SyncResponsePolicy.categoryPutTimestamp("""{"ts":123}"""))
         assertEquals(
@@ -996,6 +1225,75 @@ class SyncPolicyTest {
             SyncBackup.getBackupFileKeys(SyncBackup.parseBackupFile(server.currentRaw!!).getOrThrow()),
         )
         assertEquals(3, server.putCount)
+    }
+
+    @Test
+    fun `reserved key cleanup refetch after conditional conflict retains concurrent genuine edit`() = runBlocking {
+        val category = SyncCategory.SEARCH_HISTORY
+        val baseKey = "search_history/base"
+        val localKey = "search_history/local"
+        val concurrentKey = "search_history/concurrent"
+        val reservedKey = "CLOUDSYNC_BASELINE_V2_legacy"
+        val contaminated = backup(mapOf(baseKey to "base", reservedKey to "private"))
+        val originalRawHash = SyncBackup.computeHash(contaminated.toJsonSorted())
+        val server = FakeCasServer(category, contaminated)
+        val credentials = snapshot(backup = true, restore = false)
+        val originalObservation = (SyncNetwork.fetchManifest(credentials, server) { credentials }
+            as SyncCallResult.Success).value
+        val originalPayload = (SyncNetwork.fetchCategory(category, credentials, server) { credentials }
+            as SyncCallResult.Success).value
+        val originalCloud = SyncBackup.withoutPluginOwnedKeys(
+            SyncCloudIntegrity.parse(
+                originalPayload.data, originalPayload.hash,
+                originalObservation.manifest.getMeta(category)!!.hash,
+            ).getOrThrow(),
+        )
+        val prior = SyncBaselinePolicy.withoutPluginOwnedKeys(baseline(contaminated))
+        val local = backup(mapOf(baseKey to "base", localKey to "local"))
+        val cleanup = SyncBackup.mergeBackupFiles(
+            category, local, originalCloud, prior, originalRawHash,
+        )
+        val cleanupJson = cleanup.toJsonSorted()
+        val cleanupHash = SyncBackup.computeHash(cleanupJson)
+
+        val concurrent = backup(mapOf(baseKey to "base", reservedKey to "private", concurrentKey to "remote"))
+        val concurrentJson = concurrent.toJsonSorted()
+        val concurrentPut = SyncNetwork.pushCategories(
+            mapOf(category to (concurrentJson to SyncBackup.computeHash(concurrentJson))),
+            credentials, originalObservation, server,
+        ) { credentials }
+        assertEquals(setOf(category), concurrentPut.successful.keys)
+
+        val staleCleanup = SyncNetwork.pushCategories(
+            mapOf(category to (cleanupJson to cleanupHash)), credentials, originalObservation, server,
+        ) { credentials }
+        assertEquals(setOf(category), staleCleanup.retryableFailures)
+        assertEquals(originalRawHash, server.lastPutHeaders[SyncConditionalWritePolicy.BASE_HASH_HEADER])
+
+        val latestObservation = (SyncNetwork.fetchManifest(credentials, server) { credentials }
+            as SyncCallResult.Success).value
+        val latestPayload = (SyncNetwork.fetchCategory(category, credentials, server) { credentials }
+            as SyncCallResult.Success).value
+        val latestRawHash = SyncBackup.computeHash(latestPayload.data)
+        val latestCloud = SyncBackup.withoutPluginOwnedKeys(
+            SyncCloudIntegrity.parse(
+                latestPayload.data, latestPayload.hash,
+                latestObservation.manifest.getMeta(category)!!.hash,
+            ).getOrThrow(),
+        )
+        val merged = SyncBackup.mergeBackupFiles(category, local, latestCloud, prior, latestRawHash)
+        val mergedKeys = SyncBackup.getBackupFileKeys(merged)
+        assertEquals(setOf(baseKey, localKey, concurrentKey), mergedKeys)
+        val mergedJson = merged.toJsonSorted()
+        val retry = SyncNetwork.pushCategories(
+            mapOf(category to (mergedJson to SyncBackup.computeHash(mergedJson))),
+            credentials, latestObservation, server,
+        ) { credentials }
+        assertEquals(setOf(category), retry.successful.keys)
+        assertEquals(latestRawHash, server.lastPutHeaders[SyncConditionalWritePolicy.BASE_HASH_HEADER])
+        val final = SyncBackup.parseBackupFile(server.currentRaw!!).getOrThrow()
+        assertEquals(setOf(baseKey, localKey, concurrentKey), SyncBackup.getBackupFileKeys(final))
+        assertTrue(SyncBackup.getBackupFileKeys(final).none(SyncBackup::isPluginOwnedKey))
     }
 
     @Test
@@ -1440,6 +1738,30 @@ class SyncPolicyTest {
     private fun baseline(backup: BackupFile): SyncCategoryBaseline =
         SyncBaselinePolicy.acknowledged(100L, SyncBackup.computeHash(backup.toJsonSorted()), backup)
 
+    private fun typedBackup(datastore: Map<String, Any>, settings: Map<String, Any>): BackupFile =
+        BackupFile(typedVars(datastore), typedVars(settings))
+
+    private fun backupForPreferences(
+        category: SyncCategory,
+        preferences: FakeRestorePreferences,
+    ): BackupFile {
+        fun section(values: Map<String, Any>): BackupVars = typedVars(
+            values.filterKeys { SyncBackup.classifyKey(it) == category },
+        )
+        return BackupFile(section(preferences.data), section(preferences.settings))
+    }
+
+    private fun typedVars(values: Map<String, Any>): BackupVars = BackupVars(
+        bool = values.filterValues { it is Boolean }.mapValues { it.value as Boolean },
+        int = values.filterValues { it is Int }.mapValues { it.value as Int },
+        string = values.filterValues { it is String }.mapValues { it.value as String },
+        float = values.filterValues { it is Float }.mapValues { it.value as Float },
+        long = values.filterValues { it is Long }.mapValues { it.value as Long },
+        stringSet = values.filterValues { value ->
+            value is Set<*> && value.all { it is String }
+        }.mapValues { it.value as Set<String> },
+    )
+
     private fun backup(strings: Map<String, String>): BackupFile {
         val vars = BackupVars(
             bool = emptyMap(),
@@ -1490,7 +1812,7 @@ class SyncPolicyTest {
 
     private class FakeRestorePreferences(
         val data: MutableMap<String, Any>,
-        private val settings: MutableMap<String, Any>,
+        val settings: MutableMap<String, Any>,
         private val onDispatcher: () -> Boolean,
     ) : SyncRestorePreferences {
         var allCalls = 0
@@ -1534,23 +1856,31 @@ class SyncPolicyTest {
         transport: FakeCycleTransport,
         beforeRestoreApply: () -> Unit = {},
     ): FakeCycleOutcome {
-        val category = SyncCategory.SEARCH_HISTORY
+        val category = transport.category
+        val previousBaseline = SyncBaselinePolicy.withoutPluginOwnedKeys(previous)
         val observation = (SyncNetwork.fetchManifest(credentials, transport) { credentials }
             as SyncCallResult.Success).value
         val meta = observation.manifest.getMeta(category)!!
-        val payload = (SyncNetwork.fetchCategory(category, credentials, transport) { credentials }
-            as SyncCallResult.Success).value
-        val cloud = SyncCloudIntegrity.parse(payload.data, payload.hash, meta.hash).getOrThrow()
-        val cloudHash = SyncBackup.computeHash(payload.data)
-        val localBefore = dataBackup(preferences.data.mapValues { it.value as String })
+        val localBefore = backupForPreferences(category, preferences)
         val localJson = localBefore.toJsonSorted()
         val localHash = SyncBackup.computeHash(localJson)
-        val merged = SyncBackup.mergeBackupFiles(category, localBefore, cloud, previous, cloudHash)
+        val canSkipFetch = SyncCategoryPlanner.canSkipCategoryFetch(
+            meta.hash, previousBaseline.hash, localHash, hasDirtyChanges = false,
+        )
+        val (cloud, cloudHash) = if (canSkipFetch) {
+            localBefore to meta.hash
+        } else {
+            val payload = (SyncNetwork.fetchCategory(category, credentials, transport) { credentials }
+                as SyncCallResult.Success).value
+            val parsed = SyncCloudIntegrity.parse(payload.data, payload.hash, meta.hash).getOrThrow()
+            SyncBackup.withoutPluginOwnedKeys(parsed) to SyncBackup.computeHash(payload.data)
+        }
+        val merged = SyncBackup.mergeBackupFiles(category, localBefore, cloud, previousBaseline, cloudHash)
         val mergedJson = if (merged == localBefore) localJson else merged.toJsonSorted()
         val mergedHash = SyncBackup.computeHash(mergedJson)
         val plan = SyncCategoryPlanner.plan(
             credentials, category, localHash, mergedHash, cloudHash, true,
-            SyncBackup.getBackupFileKeys(merged), previous.knownKeys, localHash != previous.hash,
+            SyncBackup.getBackupFileKeys(merged), previousBaseline.knownKeys, localHash != previousBaseline.hash,
         )
 
         val skippedKeys = mutableSetOf<String>()
@@ -1559,7 +1889,7 @@ class SyncPolicyTest {
             val outcome = coroutineScope {
                 val restore = async(start = CoroutineStart.UNDISPATCHED) {
                     SyncBackup.restoreCategory(
-                        category, merged, localBefore, credentials, previous.knownKeys,
+                        category, merged, localBefore, credentials, previousBaseline.knownKeys,
                         dispatcher, preferences, isAllowed = { true },
                     )
                 }
@@ -1570,9 +1900,9 @@ class SyncPolicyTest {
             skippedKeys.addAll(assertNotNull(outcome).skippedKeys)
         }
 
-        val localAfter = dataBackup(preferences.data.mapValues { it.value as String })
+        val localAfter = backupForPreferences(category, preferences)
         var nextBaseline = SyncBaselinePolicy.acknowledgedCommon(
-            previous, meta.ts.toLong(), cloudHash, localAfter, cloud, excludedKeys = skippedKeys,
+            previousBaseline, meta.ts.toLong(), cloudHash, localAfter, cloud, excludedKeys = skippedKeys,
         )
         var pushResult: SyncPushResult? = null
         if (plan.push) {
@@ -1581,7 +1911,7 @@ class SyncPolicyTest {
             val serverTs = pushResult.successful[category]
             if (serverTs != null) {
                 nextBaseline = SyncBaselinePolicy.acknowledgedCommon(
-                    previous, serverTs, mergedHash, localAfter, merged, excludedKeys = skippedKeys,
+                    previousBaseline, serverTs, mergedHash, localAfter, merged, excludedKeys = skippedKeys,
                 )
             }
         }
@@ -1589,7 +1919,7 @@ class SyncPolicyTest {
     }
 
     private class FakeCycleTransport(
-        private val category: SyncCategory,
+        val category: SyncCategory,
         initial: BackupFile,
     ) : SyncHttpTransport {
         var currentRaw: String = initial.toJsonSorted()
@@ -1600,6 +1930,8 @@ class SyncPolicyTest {
         var categoryRequests = 0
             private set
         var putRequests = 0
+            private set
+        var lastPutHeaders: Map<String, String> = emptyMap()
             private set
         private var timestamp = 100L
 
@@ -1646,6 +1978,7 @@ class SyncPolicyTest {
             headers: Map<String, String>,
         ): SyncHttpResponse {
             putRequests++
+            lastPutHeaders = headers
             if (putStatus !in 200..299) return SyncHttpResponse(putStatus, "")
             if (!url.endsWith("/v1/sync/categories/${category.key}")) return SyncHttpResponse(404, "")
             val raw = json["data"]?.let(SyncNetwork::decompressData) ?: return SyncHttpResponse(400, "")

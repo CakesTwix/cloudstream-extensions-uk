@@ -392,7 +392,7 @@ class CloudSyncPlugin : Plugin() {
             }
 
             val baselinesByCategory = enabledCategories.associateWith {
-                SyncStorage.getCategoryBaseline(credentials, it)
+                SyncBaselinePolicy.withoutPluginOwnedKeys(SyncStorage.getCategoryBaseline(credentials, it))
             }
             val knownLocalKeysByCategory = baselinesByCategory.mapValues { (_, baseline) -> baseline.knownKeys }
             val initialLocalSnapshots = coroutineScope {
@@ -441,8 +441,9 @@ class CloudSyncPlugin : Plugin() {
                         }
 
                         val baseline = baselinesByCategory[category] ?: SyncCategoryBaseline()
-                        val inSync = meta.hash.isNotEmpty() && meta.hash == baseline.hash &&
-                            meta.hash == local.hash && category !in consumedDirty
+                        val inSync = SyncCategoryPlanner.canSkipCategoryFetch(
+                            meta.hash, baseline.hash, local.hash, category in consumedDirty,
+                        )
                         if (inSync) return@async category to CloudSnapshot(backup = local.backup, hash = meta.hash)
 
                         try {
@@ -460,7 +461,8 @@ class CloudSyncPlugin : Plugin() {
                                 return@async category to CloudSnapshot(failed = true, retryableFailure = true)
                             }
                             val observedHash = SyncBackup.computeHash(payload.data)
-                            category to CloudSnapshot(parsed.getOrThrow(), observedHash)
+                            val sanitized = SyncBackup.withoutPluginOwnedKeys(parsed.getOrThrow())
+                            category to CloudSnapshot(sanitized, observedHash)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {

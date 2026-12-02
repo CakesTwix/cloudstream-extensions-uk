@@ -408,6 +408,20 @@ internal data class SyncCycleResult(
 )
 
 internal object SyncBaselinePolicy {
+    fun withoutPluginOwnedKeys(baseline: SyncCategoryBaseline): SyncCategoryBaseline {
+        val hasReservedKeys = baseline.knownKeys.any(SyncBackup::isPluginOwnedKey) ||
+            baseline.valueHashes.keys.any { identity ->
+                SyncBackup.isPluginOwnedKey(identity.substringAfterLast('\u0000'))
+            }
+        if (!hasReservedKeys) return baseline
+
+        val knownKeys = baseline.knownKeys.filterNotTo(mutableSetOf(), SyncBackup::isPluginOwnedKey)
+        val valueHashes = baseline.valueHashes.filterKeys { identity ->
+            !SyncBackup.isPluginOwnedKey(identity.substringAfterLast('\u0000'))
+        }
+        return baseline.copy(knownKeys = knownKeys, valueHashes = valueHashes)
+    }
+
     fun valueHashes(backup: BackupFile): Map<String, String> = buildMap {
         addValueHashes("datastore", "_Bool", backup.datastore.bool)
         addValueHashes("datastore", "_Int", backup.datastore.int)
@@ -530,6 +544,13 @@ internal object SyncCycleActions {
 }
 
 internal object SyncCategoryPlanner {
+    fun canSkipCategoryFetch(
+        metaHash: String,
+        baselineHash: String,
+        localHash: String,
+        hasDirtyChanges: Boolean,
+    ): Boolean = metaHash.isNotEmpty() && metaHash == baselineHash && metaHash == localHash && !hasDirtyChanges
+
     fun plan(
         creds: SyncCredentialsSnapshot,
         category: SyncCategory,
