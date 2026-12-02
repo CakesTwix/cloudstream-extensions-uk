@@ -60,11 +60,14 @@ object SyncBackup {
         "results_sorting_mode", "library_folder", "viewpager_item_key",
     )
 
+    internal fun isPluginOwnedKey(key: String): Boolean =
+        key.startsWith("CLOUDSYNC_", ignoreCase = true)
+
     private fun String.isTransferable(): Boolean {
         val lower = this.lowercase()
         // TODO: Замінити пошук підрядка на явні точні ключі та префікси,
         // щоб схоже ім'я не виключило стороннє налаштування випадково.
-        return !nonTransferableKeys.any { lower.contains(it.lowercase()) }
+        return !isPluginOwnedKey(this) && !nonTransferableKeys.any { lower.contains(it.lowercase()) }
     }
 
     fun classifyKey(key: String): SyncCategory? {
@@ -123,6 +126,45 @@ object SyncBackup {
         val backup: BackupFile? = syncGson.fromJson(root, BackupFile::class.java)
         requireNotNull(backup) { "Cloud backup is null" }
         backup
+    }
+
+    internal fun withoutPluginOwnedKeys(backupFile: BackupFile): BackupFile {
+        val datastore = backupFile.datastore.withoutPluginOwnedKeys()
+        val settings = backupFile.settings.withoutPluginOwnedKeys()
+        return if (datastore === backupFile.datastore && settings === backupFile.settings) {
+            backupFile
+        } else {
+            BackupFile(datastore, settings)
+        }
+    }
+
+    private fun BackupVars.withoutPluginOwnedKeys(): BackupVars {
+        fun <T> Map<String, T>?.filtered(): Map<String, T>? {
+            if (this == null || keys.none { isPluginOwnedKey(it) }) return this
+            return filterKeys { !isPluginOwnedKey(it) }
+        }
+
+        val filteredBool = bool.filtered()
+        val filteredInt = int.filtered()
+        val filteredString = string.filtered()
+        val filteredFloat = float.filtered()
+        val filteredLong = long.filtered()
+        val filteredStringSet = stringSet.filtered()
+        return if (
+            filteredBool === bool && filteredInt === int && filteredString === string &&
+            filteredFloat === float && filteredLong === long && filteredStringSet === stringSet
+        ) {
+            this
+        } else {
+            copy(
+                bool = filteredBool,
+                int = filteredInt,
+                string = filteredString,
+                float = filteredFloat,
+                long = filteredLong,
+                stringSet = filteredStringSet,
+            )
+        }
     }
 
     private fun isCompleteVarsSection(section: JsonObject): Boolean {
