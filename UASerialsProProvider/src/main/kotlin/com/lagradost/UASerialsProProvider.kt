@@ -224,7 +224,10 @@ class UASerialsProProvider : MainAPI() {
         }
 
         val playerTabs = try {
-            Gson().fromJson<List<AESPlayerDecodedModel>>(cleanJson, listAESModel).orEmpty()
+            // Gson can inject null into the non-null generic `List<AESPlayerDecodedModel>`.
+            @Suppress("UNCHECKED_CAST")
+            (Gson().fromJson<List<AESPlayerDecodedModel?>>(cleanJson, listAESModel) as List<AESPlayerDecodedModel?>)
+                .filterNotNull()
         } catch (e: Exception) {
             emptyList()
         }
@@ -241,15 +244,14 @@ class UASerialsProProvider : MainAPI() {
             trailer
         }
         val playerUrl = firstAvailablePlayerUrl(
-            listOfNotNull(playerTabs.firstOrNull { it.tabName == "Плеєр" }?.url) +
+            listOfNotNull(playerTabs.firstOrNull { it.tabName.orEmpty() == "Плеєр" }?.url) +
                 playerTabs.map { it.url }
         )
-
-        val playerHtml = if (playerUrl != null) {
-            session.get(playerUrl, headers = defaultHeaders(mainUrl)).text
-        } else {
-            ""
+        if (playerUrl == null) {
+            throw ErrorLoadingException("Не знайдено придатне посилання на плеєр для цього запису")
         }
+
+        val playerHtml = session.get(playerUrl, headers = defaultHeaders(mainUrl)).text
 
         val encodedFile = fileRegex.find(playerHtml)?.groups?.get(1)?.value ?: ""
         val decodedFile = if (encodedFile.isNotBlank()) {
@@ -534,16 +536,17 @@ class UASerialsProProvider : MainAPI() {
     }
 }
 
-internal fun firstAvailablePlayerUrl(urls: List<String>): String? =
-    urls.firstOrNull { it.isNotBlank() }
+internal fun firstAvailablePlayerUrl(urls: List<String?>): String? =
+    urls.firstOrNull { !it.isNullOrBlank() }
 
 /** Витягує URL лише з окремої вкладки/блоку `Трейлер`, а не з player iframe. */
 internal fun extractUASerialsTrailer(
     document: Document,
-    playerTabs: List<AESPlayerDecodedModel> = emptyList(),
+    playerTabs: List<AESPlayerDecodedModel?> = emptyList(),
 ): String? {
     playerTabs.asSequence()
-        .filter { it.tabName.contains("трейлер", ignoreCase = true) }
+        .filterNotNull()
+        .filter { it.tabName.orEmpty().contains("трейлер", ignoreCase = true) }
         .mapNotNull { normalizeUASerialsTrailerUrl(it.url) }
         .firstOrNull()
         ?.let { return it }

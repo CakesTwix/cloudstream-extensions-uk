@@ -1,6 +1,7 @@
 package com.lagradost
 
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.network.CloudflareKiller
@@ -12,10 +13,24 @@ import com.lagradost.nicehttp.Session
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import java.util.*
+import java.util.concurrent.TimeUnit
+import okhttp3.OkHttpClient
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+
+internal fun buildUakinoSearchBody(query: String): Map<String, String> = mapOf(
+    "do" to "search",
+    "subaction" to "search",
+    "story" to query.replace(" ", "+"),
+)
+
+internal fun uakinoSearchClient(base: OkHttpClient): OkHttpClient =
+    base.newBuilder()
+        .callTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
 
 class UakinoProvider : MainAPI() {
 
@@ -39,6 +54,9 @@ class UakinoProvider : MainAPI() {
             .build()
     }
     private val session by lazy { Session(client) }
+
+    private val searchClient by lazy { uakinoSearchClient(client) }
+    private val searchSession by lazy { Session(searchClient) }
 
     // Sections
     override val mainPage =
@@ -161,16 +179,17 @@ class UakinoProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val document =
-            session.post(
-                url = "$mainUrl/ua/",
-                data =
-                    mapOf(
-                        "do" to "search",
-                        "subaction" to "search",
-                        "story" to query.replace(" ", "+")
-                    ),
-                headers = headers()
-            ).document
+            try {
+                searchSession.post(
+                    url = "$mainUrl/ua/",
+                    data = buildUakinoSearchBody(query),
+                    headers = headers()
+                ).document
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                throw ErrorLoadingException("Пошук не виконано: перевірте з'єднання")
+            }
 
         return document
             .select("div.movie-item.short-item")

@@ -11,6 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.jsoup.Jsoup
 import java.io.IOException
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -26,6 +27,30 @@ import okio.buffer
 import okhttp3.ResponseBody.Companion.toResponseBody
 
 class UakinoParsingTest {
+    @Test
+    fun `search body uses the legacy POST fields and plus-escaped story`() {
+        assertEquals(
+            mapOf(
+                "do" to "search",
+                "subaction" to "search",
+                "story" to "тест+фільм",
+            ),
+            buildUakinoSearchBody("тест фільм"),
+        )
+    }
+
+    @Test
+    fun `search client bounds timeouts and keeps base interceptors`() {
+        val marker = Interceptor { chain -> chain.proceed(chain.request()) }
+        val base = OkHttpClient.Builder().addInterceptor(marker).build()
+
+        val derived = uakinoSearchClient(base)
+
+        assertEquals(10_000, derived.callTimeoutMillis)
+        assertEquals(10_000, derived.readTimeoutMillis)
+        assertTrue(derived.interceptors.contains(marker))
+    }
+
     @Test
     fun `player URL keeps a valid HTTPS scheme`() {
         assertEquals("https://video.example/player", normalizeUakinoPlayerUrl("http://video.example/player"))
