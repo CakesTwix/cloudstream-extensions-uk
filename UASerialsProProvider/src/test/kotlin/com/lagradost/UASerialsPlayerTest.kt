@@ -15,6 +15,23 @@ class UASerialsPlayerTest {
     }
 
     @Test
+    fun `null and blank player tab URLs are skipped without throwing`() {
+        // Gson can set null into non-null String fields of AESPlayerDecodedModel.
+        val playerTabUrls: List<String?> = listOf(
+            null,
+            "",
+            "   ",
+            "https://player.example/1693-sam-udoma-1990film",
+            null,
+        )
+        assertEquals(
+            "https://player.example/1693-sam-udoma-1990film",
+            firstAvailablePlayerUrl(playerTabUrls),
+        )
+        assertEquals(null, firstAvailablePlayerUrl(listOf<String?>(null, "", "   ")))
+    }
+
+    @Test
     fun `cryptojsAESHandler safely handles null and empty data without throwing NPE`() {
         assertEquals("", cryptojsAESHandler(null, "297796CCB81D255125", false))
         assertEquals(
