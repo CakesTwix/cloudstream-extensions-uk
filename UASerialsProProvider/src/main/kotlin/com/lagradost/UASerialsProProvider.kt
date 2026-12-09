@@ -224,7 +224,10 @@ class UASerialsProProvider : MainAPI() {
         }
 
         val playerTabs = try {
-            Gson().fromJson<List<AESPlayerDecodedModel>>(cleanJson, listAESModel).orEmpty()
+            // Gson can inject null into the non-null generic `List<AESPlayerDecodedModel>`.
+            @Suppress("UNCHECKED_CAST")
+            (Gson().fromJson<List<AESPlayerDecodedModel?>>(cleanJson, listAESModel) as List<AESPlayerDecodedModel?>)
+                .filterNotNull()
         } catch (e: Exception) {
             emptyList()
         }
@@ -241,7 +244,7 @@ class UASerialsProProvider : MainAPI() {
             trailer
         }
         val playerUrl = firstAvailablePlayerUrl(
-            listOfNotNull(playerTabs.firstOrNull { it.tabName == "Плеєр" }?.url) +
+            listOfNotNull(playerTabs.firstOrNull { it.tabName.orEmpty() == "Плеєр" }?.url) +
                 playerTabs.map { it.url }
         )
         if (playerUrl == null) {
@@ -539,10 +542,11 @@ internal fun firstAvailablePlayerUrl(urls: List<String?>): String? =
 /** Витягує URL лише з окремої вкладки/блоку `Трейлер`, а не з player iframe. */
 internal fun extractUASerialsTrailer(
     document: Document,
-    playerTabs: List<AESPlayerDecodedModel> = emptyList(),
+    playerTabs: List<AESPlayerDecodedModel?> = emptyList(),
 ): String? {
     playerTabs.asSequence()
-        .filter { it.tabName.contains("трейлер", ignoreCase = true) }
+        .filterNotNull()
+        .filter { it.tabName.orEmpty().contains("трейлер", ignoreCase = true) }
         .mapNotNull { normalizeUASerialsTrailerUrl(it.url) }
         .firstOrNull()
         ?.let { return it }
