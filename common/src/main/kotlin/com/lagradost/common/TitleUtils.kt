@@ -20,7 +20,7 @@ object TitleUtils {
         Regex("""\s*\((?:українською|укр\.?|озвучка|дубляж)[^)]*\)\s*$""", RegexOption.IGNORE_CASE),
         // контекстні категорії перед "українською" (наприклад "мультсеріали українською", "всі серії українською")
         Regex(
-            """(\b(?:всі\s+серії|сезон|серія|дубляж|озвучка|переклад|фільми?|серіали?|мультфільми?|мультсеріали?))\s+українською(?:\s+мовою)?\s*$""",
+            """((?<!\p{L})(?:всі\s+серії|сезон|серія|дубляж|озвучка|переклад|фільми?|серіали?|мультфільми?|мультсеріали?))\s+українською(?:\s+мовою)?\s*$""",
             RegexOption.IGNORE_CASE
         ),
     )
@@ -40,7 +40,7 @@ object TitleUtils {
         var result = raw.trim()
 
         for (regex in seoPatterns) {
-            result = if (regex.pattern.startsWith("(\\b")) {
+            result = if (regex.pattern.startsWith("((?<!")) {
                 regex.replace(result, "$1")
             } else {
                 regex.replace(result, "")
