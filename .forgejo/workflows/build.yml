@@ -19,12 +19,12 @@ jobs:
     runs-on: debian-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@master
+        uses: actions/checkout@61b9e3751b92087fd0b06925ba6dd6314e06f089
         with:
           path: "src"
 
       - name: Checkout builds
-        uses: actions/checkout@master
+        uses: actions/checkout@61b9e3751b92087fd0b06925ba6dd6314e06f089
         with:
           ref: "builds"
           path: "builds"
@@ -33,7 +33,7 @@ jobs:
         run: rm $GITHUB_WORKSPACE/builds/*.cs3 || true
 
       - name: Setup JDK 17
-        uses: https://github.com/actions/setup-java@v3
+        uses: https://github.com/actions/setup-java@e9fbacdec3bb3b6036605a3e6f7995d66773a8c6
         with:
           java-version: 17
           distribution: 'temurin'
@@ -41,7 +41,7 @@ jobs:
       - name: Setup Android SDK
         # §75: v3 kırıldı — android-actions issue #537 (`tools` paketi deprecate)
         # ve #536 (commandlinetools URL 404). v4 = maintainer cmdline-tools yolu.
-        uses: https://github.com/android-actions/setup-android@v4
+        uses: https://github.com/android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
         with:
           packages: 'platform-tools'
 
