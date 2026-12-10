@@ -29,7 +29,15 @@ data class Sounds (
 
 data class AESPlayerDecodedModel (
 
-    @SerializedName("tabName") val tabName : String,
-    @SerializedName("url") val url : String
+    @SerializedName("tabName") val tabName : String? = null,
+    @SerializedName("url") val url : String? = null,
+    @SerializedName("autoswitch") val autoswitch : Boolean? = null,
+    @SerializedName("episodes") val episodes : List<AESEpisodeModel>? = null
+)
+
+data class AESEpisodeModel (
+
+    @SerializedName("title") val title : String? = null,
+    @SerializedName("url") val url : String? = null
 )
 

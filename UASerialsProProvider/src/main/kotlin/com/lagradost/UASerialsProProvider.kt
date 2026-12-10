@@ -31,7 +31,9 @@ import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.M3u8Helper
+import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.models.AESPlayerDecodedModel
 import com.lagradost.models.DecodedJSON
 import com.lagradost.nicehttp.Session
@@ -139,6 +141,16 @@ class UASerialsProProvider : MainAPI() {
         }
     }
 
+    private fun UASerialsFranchiseItem.toSearchResponse(): AnimeSearchResponse {
+        // Lambda receiver takes priority: bind the item poster before entering the builder.
+        val franchisePoster = posterUrl
+        return newAnimeSearchResponse(name, url, TvType.Anime) {
+            this.posterUrl = franchisePoster
+            this.posterHeaders = mapOf("Referer" to mainUrl)
+            addDubStatus(isDub = true)
+        }
+    }
+
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -194,9 +206,17 @@ class UASerialsProProvider : MainAPI() {
         val countries = document.select(countrySelector).map { it.text() }
         val description = document.selectFirst(descriptionSelector)?.text()?.trim()
         val plot = if (countries.isNotEmpty()) "<b>Країна: ${countries.joinToString(", ")}.</b> $description" else description
-        val recommendations = document.select(animeSelector).map {
-            it.toSearchResponse()
-        }
+        val recommendationCards = document.select(animeSelector).map { it.toSearchResponse() }
+        val keptUrls = excludeCurrentUrl(recommendationCards.map { it.url }, url)
+            .toSet()
+        val baseRecommendations = recommendationCards.filter { it.url in keptUrls }
+        val existingUrls = baseRecommendations.mapTo(mutableSetOf<String>()) { it.url.trim() }
+        existingUrls.add(url.trim())
+        existingUrls.add(normalizeRecommendationUrl(url))
+        val recommendations = baseRecommendations + appendFranchiseItems(
+            existingUrls,
+            parseFranchiseItems(document, mainUrl),
+        ).map { it.toSearchResponse() }
 
         val tag1 = document.selectFirst("player-control[data-tag1]")?.attr("data-tag1")
             ?: document.select("div.fplayer player-control").attr("data-tag1")
@@ -243,10 +263,7 @@ class UASerialsProProvider : MainAPI() {
         } else {
             trailer
         }
-        val playerUrl = firstAvailablePlayerUrl(
-            listOfNotNull(playerTabs.firstOrNull { it.tabName.orEmpty() == "Плеєр" }?.url) +
-                playerTabs.map { it.url }
-        )
+        val playerUrl = firstAvailablePlayerUrl(playerUrlsFromPlayerTabs(playerTabs))
         if (playerUrl == null) {
             throw ErrorLoadingException("Не знайдено придатне посилання на плеєр для цього запису")
         }
@@ -259,13 +276,6 @@ class UASerialsProProvider : MainAPI() {
             else Decoder.tortugaDecode(encodedFile) ?: ""
         } else {
             ""
-        }
-
-        val subRaw = subsRegex.find(playerHtml)?.groups?.get(1)?.value ?: ""
-        val subtitleUrl = when {
-            subRaw.startsWith("[") -> subRaw
-            subRaw.isNotBlank() -> Decoder.tortugaDecode(subRaw) ?: ""
-            else -> ""
         }
 
         val listTortugaSeasonModel = object : TypeToken<List<TortugaSeason>>() { }.type
@@ -321,7 +331,11 @@ class UASerialsProProvider : MainAPI() {
             // Для фільмів/мультфільмів: якщо є переклад на сторінці — використовуємо його,
             // інакше fallback на назву контенту
             val sourceName = translation.ifBlank { title.replace("|", "") }
-            newMovieLoadResponse(title, url, TvType.Movie, "$sourceName|${playerUrl.orEmpty()}") {
+            val voices = voiceTracksFromPlayerTabs(playerTabs, fallbackLabel = sourceName)
+            if (voices.isEmpty()) {
+                throw ErrorLoadingException("Не знайдено придатне посилання на плеєр для цього запису")
+            }
+            newMovieLoadResponse(title, url, TvType.Movie, uaserialsMovieData(sourceName, voices)) {
                 this.posterUrl = poster
                 this.score = Score.from10(rating)
                 this.year = year
@@ -349,7 +363,49 @@ class UASerialsProProvider : MainAPI() {
     ): Boolean {
         val dataList = data.split("|")
 
-        // Movie
+        // Movie with named voice tracks: one master `ExtractorLink` per voice.
+        if (dataList.size == 2) {
+            val voices = decodeUASerialsVoiceTracks(dataList[1])
+            if (voices != null) {
+                var emitted = false
+                val subtitleEntries = mutableListOf<Triple<String, String, String>>()
+                voices.forEach { voice ->
+                    val html = runCatching {
+                        session.get(voice.url, headers = defaultHeaders(mainUrl)).text
+                    }.getOrDefault("")
+                    val m3u8Raw = fileRegex.find(html)?.groups?.get(1)?.value ?: ""
+                    val m3u8Url = when {
+                        m3u8Raw.startsWith("http") -> m3u8Raw
+                        m3u8Raw.isNotBlank() -> Decoder.tortugaDecode(m3u8Raw) ?: ""
+                        else -> ""
+                    }
+                    if (m3u8Url.isBlank()) return@forEach
+                    // Як в EneyidaProvider: master-плейлист напряму, без M3u8Helper,
+                    // бо розщеплення на якості втрачає аудіодоріжку.
+                    callback.invoke(
+                        ExtractorLink(
+                            source = voice.name,
+                            name = voice.name,
+                            url = m3u8Url,
+                            referer = "https://tortuga.tw/",
+                            quality = Qualities.Unknown.value,
+                            type = ExtractorLinkType.M3U8,
+                        )
+                    )
+                    emitted = true
+
+                    val subRaw = subsRegex.find(html)?.groups?.get(1)?.value ?: ""
+                    val (label, url) = parseUASerialsSubtitle(subRaw) ?: return@forEach
+                    subtitleEntries.add(Triple(voice.name, label, url))
+                }
+                dedupeUASerialsVoiceSubtitles(subtitleEntries).forEach { (name, url) ->
+                    subtitleCallback.invoke(newSubtitleFile(name, url))
+                }
+                return emitted
+            }
+        }
+
+        // Movie (legacy single-URL data)
         if (dataList.size == 2 && !dataList[0].startsWith("http") && !dataList[0].startsWith("{")) {
             if (dataList[1].isBlank()) return false
             val html = session.get(
@@ -539,6 +595,136 @@ class UASerialsProProvider : MainAPI() {
 internal fun firstAvailablePlayerUrl(urls: List<String?>): String? =
     urls.firstOrNull { !it.isNullOrBlank() }
 
+/**
+ * Розбирає сире значення `subtitle:` з HTML гравця на пару (мітка, URL).
+ * Чистий хелпер: без мережі й без типів застосунку у сигнатурі.
+ * Raw `[label]url` лишається як є, інакше значення декодується через `decode`.
+ */
+internal fun parseUASerialsSubtitle(
+    raw: String,
+    decode: (String) -> String? = { UASerialsProProvider.Decoder.tortugaDecode(it) },
+): Pair<String, String>? {
+    if (raw.isBlank()) return null
+    val normalized = if (raw.startsWith("[")) raw else decode(raw) ?: return null
+    if (normalized.isBlank()) return null
+    val label = normalized.substringAfterLast("[").substringBefore("]")
+    val url = normalized.substringAfter("]").trim()
+    if (label.isBlank() || url.isBlank()) return null
+    return label to url
+}
+
+/** Voice-qualified назва субтитру: ім'я озвучки + мітка субтитру. */
+internal fun uaserialsVoiceSubtitleName(
+    voiceName: String?,
+    subtitleLabel: String?,
+    fallbackVoiceName: String = "Озвучка",
+): String {
+    val voice = voiceName?.trim().takeUnless { it.isNullOrBlank() } ?: fallbackVoiceName
+    val label = subtitleLabel?.trim().takeUnless { it.isNullOrBlank() } ?: "Субтитри"
+    return "$voice — $label"
+}
+
+/**
+ * Дедуплікує субтитри за URL, зберігаючи порядок першої появи (порядок голосів).
+ * Порожні URL відкидаються. Повертає пари (назва, URL).
+ */
+internal fun dedupeUASerialsVoiceSubtitles(
+    entries: List<Triple<String, String, String>>,
+): List<Pair<String, String>> {
+    val seen = LinkedHashSet<String>()
+    return entries.mapNotNull { (name, label, url) ->
+        if (url.isBlank() || !seen.add(url.trim())) null
+        else uaserialsVoiceSubtitleName(name, label) to url.trim()
+    }
+}
+
+/** Назва та URL однієї озвучки фільму. */
+data class UASerialsVoiceTrack(val name: String, val url: String)
+
+internal const val UASERIALS_VOICE_PREFIX = "voice:"
+private val uaserialsVoiceListType = object : TypeToken<List<UASerialsVoiceTrack>>() { }.type
+
+/**
+ * Збирає labeled voice-треки з розшифрованих вкладок: тільки не-трейлерні вкладки,
+ * вкладка «Плеєр» першою. `tab.url` і `episodes[].url` додаються з назвою епізоду
+ * (або стабільним fallback `Плеєр`/назва вкладки для порожнього `title`).
+ * YouTube-URL та трейлерні вкладки виключаються.
+ */
+internal fun voiceTracksFromPlayerTabs(
+    tabs: List<AESPlayerDecodedModel?>,
+    fallbackLabel: String = "Плеєр",
+): List<UASerialsVoiceTrack> {
+    val nonTrailerTabs = tabs.filterNotNull()
+        .filterNot { it.tabName.orEmpty().contains("трейлер", ignoreCase = true) }
+    val orderedTabs = nonTrailerTabs.partition { it.tabName == "Плеєр" }
+        .let { (player, others) -> player + others }
+
+    return orderedTabs.asSequence()
+        .flatMap { tab ->
+            val tabLabel = tab.tabName?.trim().takeUnless { it.isNullOrBlank() } ?: fallbackLabel
+            sequenceOf(UASerialsVoiceTrack(tabLabel, tab.url.orEmpty())).plus(
+                tab.episodes.orEmpty().asSequence().map { episode ->
+                    val label = episode.title?.trim().takeUnless { it.isNullOrBlank() }
+                        ?: tabLabel.ifBlank { fallbackLabel }
+                    UASerialsVoiceTrack(label, episode.url.orEmpty())
+                }
+            )
+        }
+        .filter { it.url.isNotBlank() && !isUASerialsYoutubeUrl(it.url.trim()) }
+        .map { it.copy(url = it.url.trim()) }
+        .toList()
+}
+
+/** Кодує треки як `voice:` + URL-safe Base64 JSON-масиву `{"name":...,"url":...}`. */
+@OptIn(ExperimentalEncodingApi::class)
+internal fun encodeUASerialsVoiceTracks(tracks: List<UASerialsVoiceTrack>): String {
+    val json = Gson().toJson(tracks)
+    return UASERIALS_VOICE_PREFIX + Base64.UrlSafe.encode(json.toByteArray(Charsets.UTF_8))
+}
+
+/** Розкодовує payload, повертаючи `null` для будь-якого некоректного вхідного значення. */
+@OptIn(ExperimentalEncodingApi::class)
+internal fun decodeUASerialsVoiceTracks(payload: String): List<UASerialsVoiceTrack>? {
+    if (!payload.startsWith(UASERIALS_VOICE_PREFIX)) return null
+    return try {
+        val json = String(
+            Base64.UrlSafe.decode(payload.removePrefix(UASERIALS_VOICE_PREFIX)),
+            Charsets.UTF_8,
+        )
+        @Suppress("UNCHECKED_CAST")
+        (Gson().fromJson<List<UASerialsVoiceTrack?>>(json, uaserialsVoiceListType) as List<UASerialsVoiceTrack?>)
+            .filterNotNull()
+            .filter { it.name.isNotBlank() && it.url.isNotBlank() }
+            .takeIf { it.isNotEmpty() }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** Формує `data` фільму з назвами озвучок, зберігаючи `sourceName` як перший елемент. */
+internal fun uaserialsMovieData(sourceName: String, tracks: List<UASerialsVoiceTrack>): String =
+    "$sourceName|${encodeUASerialsVoiceTracks(tracks)}"
+
+/**
+ * Формує кандидатів гравця з розшифрованих вкладок: вкладка «Плеєр» first, далі решта
+ * не-трейлерних вкладок у початковому порядку. Трейлерні вкладки виключаються повністю,
+ * URL YouTube/youtu.be відкидаються як додатковий запобіжник.
+ */
+internal fun playerUrlsFromPlayerTabs(tabs: List<AESPlayerDecodedModel?>): List<String> {
+    val nonTrailerTabs = tabs.filterNotNull()
+        .filterNot { it.tabName.orEmpty().contains("трейлер", ignoreCase = true) }
+    val orderedTabs = nonTrailerTabs.partition { it.tabName == "Плеєр" }
+        .let { (player, others) -> player + others }
+
+    return orderedTabs.asSequence()
+        .flatMap { tab ->
+            sequenceOf(tab.url).plus(tab.episodes.orEmpty().asSequence().map { it.url })
+        }
+        .mapNotNull { it?.trim()?.takeIf { value -> value.isNotBlank() } }
+        .filterNot(::isUASerialsYoutubeUrl)
+        .toList()
+}
+
 /** Витягує URL лише з окремої вкладки/блоку `Трейлер`, а не з player iframe. */
 internal fun extractUASerialsTrailer(
     document: Document,
@@ -636,3 +822,98 @@ private fun normalizeUASerialsTrailerUrl(raw: String?): String? {
 
 private fun isUASerialsYoutubeUrl(url: String): Boolean =
     url.contains("youtube.com", ignoreCase = true) || url.contains("youtu.be", ignoreCase = true)
+
+/** Один запис франшизи, розібраний зі сторінки поточного тайтлу. */
+internal data class UASerialsFranchiseItem(
+    val name: String,
+    val url: String,
+    val posterUrl: String?,
+)
+
+/**
+ * Розбирає блок `div.franchise` у локальні записи. Заголовок `.fr-head` не є частиною
+ * франшизи й не емітується. Поточний запис (`class="selected"`) теж пропускається.
+ * Відносні `href` резолвляться відносно `mainUrl`; постер деривується з числового id
+ * в href за шаблоном `/posters/<id>.jpg` (розмітка франшизи не містить `<img>`).
+ * Дублікати за абсолютним URL і порожні `href` відкидаються.
+ */
+internal fun parseFranchiseItems(
+    document: Document,
+    mainUrl: String,
+): List<UASerialsFranchiseItem> {
+    val franchise = document.selectFirst("div.franchise") ?: return emptyList()
+    val seen = mutableSetOf<String>()
+    return franchise.select("a[href]")
+        .filterNot { it.hasClass("fr-head") || it.hasClass("selected") }
+        .mapNotNull { anchor ->
+            val href = anchor.attr("href").trim()
+            if (href.isBlank()) return@mapNotNull null
+
+            val title = anchor.selectFirst(".truncate")?.text()?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: anchor.text().trim()
+            if (title.isBlank()) return@mapNotNull null
+
+            UASerialsFranchiseItem(
+                name = title,
+                url = resolveUASerialsUrl(mainUrl, href),
+                posterUrl = franchisePosterUrl(mainUrl, href),
+            ).takeIf { seen.add(it.url) }
+        }
+}
+
+/**
+ * Шаблон постера UASerials: `/posters/<numeric-id>.jpg`. Id — провідна числова частина
+ * останнього сегмента href (наприклад `8260` у `8260-sam-udoma-2021.html`).
+ * Повертає `null`, якщо id відсутній, не вигадуючи URL.
+ */
+private fun franchisePosterUrl(mainUrl: String, href: String): String? {
+    val segment = href.substringBefore("#").substringBefore("?")
+        .trimEnd('/').substringAfterLast('/')
+    val id = Regex("""^(\d+)(?:[-_.]|$)""").find(segment)?.groups?.get(1)?.value
+        ?: return null
+    return resolveUASerialsUrl(mainUrl, "/posters/$id.jpg")
+}
+
+/**
+ * Нормалізує URL для порівняння: пробіли на краях, фрагмент і кінцевий слеш не впливають
+ * на збіг поточного запису з рекомендацією.
+ */
+private fun normalizeRecommendationUrl(url: String): String =
+    url.trim().substringBefore("#").trimEnd('/')
+
+/**
+ * Виключає з [urls] варіанти, що вказують на [currentUrl], зберігаючи порядок інших.
+ * Порожній [currentUrl] нічого не виключає.
+ */
+internal fun excludeCurrentUrl(urls: List<String>, currentUrl: String): List<String> {
+    val current = normalizeRecommendationUrl(currentUrl)
+    if (current.isEmpty()) return urls
+    return urls.filterNot { normalizeRecommendationUrl(it) == current }
+}
+
+/**
+ * Додає записи франшизи до наявних URL, зберігаючи порядок. Повертає лише нові записи;
+ * дублікати за URL (включно з наявними) відкидаються.
+ */
+internal fun appendFranchiseItems(
+    existingUrls: Set<String>,
+    items: List<UASerialsFranchiseItem>,
+): List<UASerialsFranchiseItem> {
+    if (items.isEmpty()) return emptyList()
+    val seen = existingUrls.mapNotNullTo(mutableSetOf<String>()) {
+        normalizeRecommendationUrl(it).takeIf { v -> v.isNotBlank() }
+    }
+    return items.filter { seen.add(normalizeRecommendationUrl(it.url)) }
+}
+
+/** Резолвить відносне посилання франшизи відносно базового `mainUrl`. */
+private fun resolveUASerialsUrl(mainUrl: String, raw: String): String {
+    val value = raw.trim()
+    return when {
+        value.startsWith("http://", ignoreCase = true) ||
+            value.startsWith("https://", ignoreCase = true) -> value
+        value.startsWith("//") -> "https:$value"
+        else -> "${mainUrl.trimEnd('/')}/${value.trimStart('/')}"
+    }
+}
