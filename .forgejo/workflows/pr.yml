@@ -21,8 +21,11 @@ jobs:
       - name: Setup Android SDK
         uses: https://github.com/android-actions/setup-android@v4
         with:
-          packages: 'platform-tools'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
       - name: Build Plugins
         run: |
           ./gradlew make makePluginsJson
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
