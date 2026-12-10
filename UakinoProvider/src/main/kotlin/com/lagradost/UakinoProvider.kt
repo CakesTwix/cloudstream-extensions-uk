@@ -13,6 +13,7 @@ import com.lagradost.nicehttp.Session
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import java.util.*
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import okhttp3.OkHttpClient
 import org.json.JSONObject
@@ -20,11 +21,12 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
-internal fun buildUakinoSearchBody(query: String): Map<String, String> = mapOf(
-    "do" to "search",
-    "subaction" to "search",
-    "story" to query.replace(" ", "+"),
-)
+/**
+ * The search page as a plain GET (`/search/<query>/`). The legacy `POST /ua/` form and the
+ * `index.php?do=search` URLs get a Cloudflare challenge for app requests, this path does not.
+ */
+internal fun buildUakinoSearchUrl(mainUrl: String, query: String): String =
+    "$mainUrl/search/" + URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20") + "/"
 
 internal fun uakinoSearchClient(base: OkHttpClient): OkHttpClient =
     base.newBuilder()
@@ -180,9 +182,8 @@ class UakinoProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val document =
             try {
-                searchSession.post(
-                    url = "$mainUrl/ua/",
-                    data = buildUakinoSearchBody(query),
+                searchSession.get(
+                    url = buildUakinoSearchUrl(mainUrl, query),
                     headers = headers()
                 ).document
             } catch (e: CancellationException) {

@@ -28,14 +28,10 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 
 class UakinoParsingTest {
     @Test
-    fun `search body uses the legacy POST fields and plus-escaped story`() {
+    fun `search url is the GET search page with a percent-encoded query`() {
         assertEquals(
-            mapOf(
-                "do" to "search",
-                "subaction" to "search",
-                "story" to "тест+фільм",
-            ),
-            buildUakinoSearchBody("тест фільм"),
+            "https://uakino.best/search/%D1%82%D0%B5%D1%81%D1%82%20%D1%84%D1%96%D0%BB%D1%8C%D0%BC/",
+            buildUakinoSearchUrl("https://uakino.best", " тест фільм "),
         )
     }
 
