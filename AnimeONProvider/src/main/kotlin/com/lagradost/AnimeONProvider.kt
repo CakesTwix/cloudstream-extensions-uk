@@ -458,16 +458,24 @@ class AnimeONProvider : MainAPI() {
         }
     }
 
+   private fun unwrapMoonHtml(html: String): String {
+        if (!html.contains("application/octet-stream")) return html
+        val inner = MoonUtils.decryptPage(html)
+        return if (inner.isNotEmpty()) inner else html
+   }
+    
     private suspend fun getMoonIframeHtml(iframeUrl: String): String {
         val cleanUrl = MoonUtils.withPlayerParam(iframeUrl)
         moonHtmlCache[cleanUrl]?.takeIf { it.isFresh(IFRAME_HTML_TTL) }?.let { return it.value }
 
         val html = try {
-            app.get(
-                cleanUrl,
-                headers = MoonUtils.iframeHeaders(mainUrl, userAgent),
-                cacheTime = 0
-            ).text
+            unwrapMoonHtml(
+                app.get(
+                    cleanUrl,
+                    headers = MoonUtils.iframeHeaders(mainUrl, userAgent),
+                    cacheTime = 0
+                ).text
+            )
         } catch (e: Exception) {
             ""
         }
@@ -480,7 +488,7 @@ class AnimeONProvider : MainAPI() {
         val cleanUrl = MoonUtils.withPlayerParam(iframeUrl)
         moonHtmlCache[cleanUrl]?.takeIf { it.isFresh(IFRAME_HTML_TTL) }?.let { return it.value }
 
-        val html = httpGetText(cleanUrl, MoonUtils.iframeHeaders(mainUrl, userAgent)) ?: ""
+        val html = unwrapMoonHtml(httpGetText(cleanUrl, MoonUtils.iframeHeaders(mainUrl, userAgent)) ?: "")
         if (html.isNotEmpty()) moonHtmlCache[cleanUrl] = TimedValue(html)
         return html
     }
