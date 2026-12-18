@@ -16,9 +16,14 @@ object MoonUtils {
     private val subtitleEncRegex = Regex("""(?:subtitle|rawSubtitle)\s*[:=]\s*\w+\s*\(\s*["']([A-Za-z0-9+/=]+)["']\s*\)""")
     private val subtitleEntryRegex = Regex("""\[([^\]]+)\](https?://[^\[,]+)""")
     private val staticAssetRegex = Regex("""\.(jpg|jpeg|png|webp|avif|vtt|srt|txt)(\?|$)""", RegexOption.IGNORE_CASE)
-    private val contentUrlRegex = Regex("""(https?://s\.moonanime\.(?:net|art)/content/[^\s"'`]+)""")
+    private val contentUrlRegex = Regex("""(https?://s\d*\.moonanime\.(?:net|art)/content/[^\s"'`]+)""")
     private val imageTailRegex = Regex("""\.(jpg|jpeg|png)$""")
     private val hashRegex = Regex("""/iframe/([a-zA-Z0-9]+)/?""")
+
+    private val payloadRegex = Regex("""<script[^>]*type=["']application/octet-stream["'][^>]*>([A-Za-z0-9+/=\s]+)</script>""")
+    private val shardOffsetRegex = Regex("""\.slice\(\s*(\d+)\s*,\s*(\d+)\s*\)""")
+    private val keySeedRegex = Regex("""atob\(\s*["']([A-Za-z0-9+/=]{43,44})["']\s*\)""")
+    private val whitespaceRegex = Regex("""\s+""")
 
     fun origin(url: String): String {
         return try {
@@ -113,6 +118,66 @@ object MoonUtils {
         }
     }
 
+    fun decryptPage(html: String): String {
+        if (!html.contains("application/octet-stream")) return ""
+
+        val blob = payloadRegex.find(html)?.groupValues?.get(1)?.replace(whitespaceRegex, "") ?: return ""
+        val offsets = shardOffsetRegex.find(html) ?: return ""
+        val start = offsets.groupValues[1].toIntOrNull() ?: return ""
+        val end = offsets.groupValues[2].toIntOrNull() ?: return ""
+        if (end - start != 32) return ""
+
+        val seedB64 = keySeedRegex.find(html)?.groupValues?.get(1) ?: return ""
+
+        return try {
+            val raw = android.util.Base64.decode(blob, android.util.Base64.DEFAULT)
+            if (raw.size <= end) return ""
+
+            val seed = android.util.Base64.decode(seedB64, android.util.Base64.DEFAULT)
+            if (seed.size != 32) return ""
+
+            val key = ByteArray(32) { i ->
+                ((seed[i].toInt() and 0xFF) xor (raw[start + i].toInt() and 0xFF)).toByte()
+            }
+
+            val packed = ByteArray(raw.size - 32)
+            System.arraycopy(raw, 0, packed, 0, start)
+            System.arraycopy(raw, end, packed, start, raw.size - end)
+
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                javax.crypto.Cipher.DECRYPT_MODE,
+                javax.crypto.spec.SecretKeySpec(key, "AES"),
+                javax.crypto.spec.GCMParameterSpec(128, packed.sliceArray(0 until 12))
+            )
+
+            inflatePage(cipher.doFinal(packed, 12, packed.size - 12))
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    private fun inflatePage(data: ByteArray): String {
+        for (nowrap in listOf(false, true)) {
+            try {
+                val inflater = java.util.zip.Inflater(nowrap)
+                inflater.setInput(data)
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16384)
+                while (!inflater.finished()) {
+                    val n = inflater.inflate(buf)
+                    if (n == 0) break
+                    out.write(buf, 0, n)
+                }
+                inflater.end()
+                val text = out.toString("UTF-8")
+                if (text.contains("<")) return text
+            } catch (e: Exception) {
+            }
+        }
+        return ""
+    }
+
     fun playerJs(html: String): String {
         for (m in atobRegex.findAll(html)) {
             val d = outerDecode(m.groupValues[1])
@@ -131,7 +196,7 @@ object MoonUtils {
         if (html.isEmpty()) return null
 
         fun isUsablePoster(url: String?): Boolean {
-            return !url.isNullOrEmpty() && url.startsWith("http") && !url.contains("mooncdn.")
+            return !url.isNullOrEmpty() && url.startsWith("http") && !url.contains("mooncdn.space")
         }
 
         for (match in atobRegex.findAll(html)) {
