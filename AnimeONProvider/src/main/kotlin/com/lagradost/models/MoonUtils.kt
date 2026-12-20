@@ -25,6 +25,8 @@ object MoonUtils {
     private val keySeedRegex = Regex("""atob\(\s*["']([A-Za-z0-9+/=]{43,44})["']\s*\)""")
     private val whitespaceRegex = Regex("""\s+""")
 
+    private val plainVideoRegex = Regex("""https?://[^\s"'`<>,]+(?:\.m3u8|\.mp4|\.webm)[^\s"'`<>,]*""")
+
     fun origin(url: String): String {
         return try {
             val u = java.net.URI(url)
@@ -67,6 +69,7 @@ object MoonUtils {
             "User-Agent" to userAgent,
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
             "Accept-Language" to "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Accept-Encoding" to "identity",
             "Referer" to "$mainUrl/",
             "X-Requested-With" to "mark.via.gp",
             "Sec-Fetch-Site" to "none",
@@ -79,7 +82,7 @@ object MoonUtils {
 
     fun decrypt(encoded: String, key: String = "mAnK"): String {
         return try {
-            val cleanEncoded = encoded.replace("\\s".toRegex(), "")
+            val cleanEncoded = whitespaceRegex.replace(encoded, "")
             val decoded = android.util.Base64.decode(cleanEncoded, android.util.Base64.DEFAULT)
             val decryptedBytes = ByteArray(decoded.size)
 
@@ -179,17 +182,25 @@ object MoonUtils {
     }
 
     fun playerJs(html: String): String {
-        for (m in atobRegex.findAll(html)) {
-            val d = outerDecode(m.groupValues[1])
-            if (d.contains("_0xd") || d.contains("file")) {
-                return d
-            }
-        }
-        return ""
+        val blobs = atobRegex.findAll(html)
+            .map { outerDecode(it.groupValues[1]) }
+            .filter { it.isNotEmpty() }
+            .toList()
+
+        blobs.firstOrNull { it.contains("_0xd") || it.contains("file") }?.let { return it }
+
+        return blobs.firstOrNull {
+            it.contains("rawVideo") || it.contains("m3u8") || it.contains("manifest") ||
+                it.contains("hls") || it.contains("content/")
+        } ?: ""
     }
 
     fun xorKey(js: String): String? {
         return keyRegex.find(js)?.groupValues?.get(1)
+    }
+
+    fun plainVideo(text: String): String? {
+        return plainVideoRegex.find(text)?.value
     }
 
     fun posterUrl(html: String): String? {
@@ -285,13 +296,14 @@ object MoonUtils {
             }
         }
 
-        if (candidates.isEmpty()) return null
+        if (candidates.isNotEmpty()) {
+            candidates.firstOrNull { it.contains(".m3u8") }?.let { return it }
+            candidates.firstOrNull { it.contains("avc", true) || it.contains("h264", true) }?.let { return it }
+            candidates.firstOrNull { !it.contains(".webm", true) && !it.contains("vp9", true) }?.let { return it }
+            return candidates.first()
+        }
 
-        candidates.firstOrNull { it.contains(".m3u8") }?.let { return it }
-        candidates.firstOrNull { it.contains("avc", true) || it.contains("h264", true) }?.let { return it }
-        candidates.firstOrNull { !it.contains(".webm", true) && !it.contains("vp9", true) }?.let { return it }
-
-        return candidates.first()
+        return plainVideo(js)
     }
 
     fun contentUrl(js: String): String? {
