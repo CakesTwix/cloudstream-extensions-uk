@@ -197,7 +197,7 @@ class AnimeONProvider : MainAPI() {
     }
 
     private fun fetchPosterBytes(originalUrl: String, extraCookie: String? = null): ByteArray {
-        if (originalUrl.isBlank() || originalUrl.contains("mooncdn.")) return ByteArray(0)
+        if (originalUrl.isBlank() || originalUrl.contains("mooncdn.space")) return ByteArray(0)
 
         return try {
             val requestBuilder = okhttp3.Request.Builder()
@@ -217,6 +217,10 @@ class AnimeONProvider : MainAPI() {
                     requestBuilder.header("Origin", base)
 
                     getMoonCookieHeader()?.let { requestBuilder.header("Cookie", it) }
+                }
+                originalUrl.contains("mooncdn") -> {
+                    requestBuilder.header("Referer", "https://moonanime.net/")
+                    requestBuilder.header("Origin", "https://moonanime.net")
                 }
                 originalUrl.contains("ashdi.vip") -> {
                     requestBuilder.header("Referer", "https://ashdi.vip/")
@@ -274,7 +278,7 @@ class AnimeONProvider : MainAPI() {
             null
         }
     }
-
+    
     private fun fetchJsonOrNullSync(url: String): String? {
         return try {
             val request = okhttp3.Request.Builder()
@@ -543,13 +547,13 @@ class AnimeONProvider : MainAPI() {
     }
 
     private fun fetchEpisodePosterBytes(task: PosterFetchTask): ByteArray? {
-        for (episodeId in task.moonIds) {
-            val bytes = fetchSingleEpisodePosterBytes(episodeId)
+        for (posterUrl in task.apiPosters) {
+            val bytes = fetchPosterBytes(posterUrl)
             if (ProviderUtils.isImageBytes(bytes)) return bytes
         }
 
-        for (posterUrl in task.apiPosters) {
-            val bytes = fetchPosterBytes(posterUrl)
+        for (episodeId in task.moonIds) {
+            val bytes = fetchSingleEpisodePosterBytes(episodeId)
             if (ProviderUtils.isImageBytes(bytes)) return bytes
         }
 
@@ -653,7 +657,7 @@ class AnimeONProvider : MainAPI() {
 
         val apiPosters = sources.mapNotNull { s ->
             s.apiPoster?.takeIf {
-                it.isNotEmpty() && !it.contains("mooncdn.") && !it.contains("media.fenixplay.xyz")
+                it.isNotEmpty() && !it.contains("mooncdn.space") && !it.contains("media.fenixplay.xyz")
             }
         }.distinct()
 
